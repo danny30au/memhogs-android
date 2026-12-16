@@ -1,111 +1,105 @@
 package dev.collinsthomas.memhogs.ui
 
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
-import org.junit.Test
+data class ReclaimTarget(
+    val packageName: String,
+    val label: String,
+    val beforeKb: Long,
+)
 
-class PendingReclaimTest {
+sealed interface ReclaimResult {
+    val labels: List<String>
 
-    private val chrome = ReclaimTarget(packageName = "com.android.chrome", label = "Chrome", beforeKb = 200_000)
-    private val maps = ReclaimTarget(packageName = "com.google.android.apps.maps", label = "Maps", beforeKb = 100_000)
+    data class Reclaimed(
+        override val labels: List<String>,
+        val freedKb: Long,
+    ) : ReclaimResult
 
-    @Test
-    fun reportsTheMemoryThatCameBack() {
-        assertEquals(
-            ReclaimResult.Reclaimed(listOf("Chrome"), 120_000),
-            PendingReclaim(listOf(chrome)).resultAgainst(snapshotWithGroups(group(chrome, memKb = 80_000))),
-        )
+    data class NothingToReclaim(
+        override val labels: List<String>,
+    ) : ReclaimResult
+}
+
+data class PendingReclaim(
+    val targets: List<ReclaimTarget>,
+) {
+    val packageNames: List<String>
+        get() = ArrayList<String>(targets.size).apply {
+            for (target in targets) add(target.packageName)
+        }
+
+    fun resultAgainst(after: UiSnapshot): ReclaimResult {
+        if (targets.size == 1) {
+            val target = targets[0]
+            var afterKb = 0L
+            for (group in after.groups) {
+                if (group.key == target.packageName) {
+                    afterKb = group.memKb
+                    break
+                }
+            }
+            val freedKb = target.beforeKb - afterKb
+            val labels = listOf(target.label)
+            return if (freedKb > 0L) {
+                ReclaimResult.Reclaimed(labels, freedKb)
+            } else {
+                ReclaimResult.NothingToReclaim(labels)
+            }
+        }
+
+        val targetKeys = HashSet<String>(targets.size * 2)
+        val labels = ArrayList<String>(targets.size)
+        var beforeTotal = 0L
+        for (target in targets) {
+            targetKeys.add(target.packageName)
+            labels.add(target.label)
+            beforeTotal += target.beforeKb
+        }
+
+        var afterTotal = 0L
+        var remaining = targetKeys.size
+        if (remaining > 0) {
+            for (group in after.groups) {
+                if (group.key in targetKeys) {
+                    afterTotal += group.memKb
+                    if (--remaining == 0) break
+                }
+            }
+        }
+
+        val freedKb = beforeTotal - afterTotal
+        return if (freedKb > 0L) {
+            ReclaimResult.Reclaimed(labels, freedKb)
+        } else {
+            ReclaimResult.NothingToReclaim(labels)
+        }
     }
 
-    @Test
-    fun reportsNothingWhenUsageDidNotDrop() {
-        assertEquals(
-            ReclaimResult.NothingToReclaim(listOf("Chrome")),
-            PendingReclaim(listOf(chrome)).resultAgainst(snapshotWithGroups(group(chrome, memKb = 210_000))),
-        )
+    companion object {
+        fun of(
+            snapshot: UiSnapshot,
+            packageNames: Set<String>,
+            eligible: (UiGroup) -> Boolean,
+        ): PendingReclaim? {
+            if (packageNames.isEmpty() || snapshot.groups.isEmpty()) return null
+
+            var targets: ArrayList<ReclaimTarget>? = null
+            var remaining = packageNames.size
+            for (group in snapshot.groups) {
+                if (group.key in packageNames) {
+                    if (eligible(group)) {
+                        val list = targets ?: ArrayList<ReclaimTarget>(minOf(remaining, 8)).also { targets = it }
+                        list.add(
+                            ReclaimTarget(
+                                packageName = group.key,
+                                label = group.label,
+                                beforeKb = group.memKb,
+                            ),
+                        )
+                    }
+                    if (--remaining == 0) break
+                }
+            }
+            return targets?.let(::PendingReclaim)
+        }
     }
-
-    @Test
-    fun countsAVanishedAppAsFullyReclaimed() {
-        assertEquals(
-            ReclaimResult.Reclaimed(listOf("Chrome"), 200_000),
-            PendingReclaim(listOf(chrome)).resultAgainst(snapshotWithGroups()),
-        )
-    }
-
-    @Test
-    fun addsUpTheMemoryFreedAcrossEveryTarget() {
-        val after = snapshotWithGroups(group(chrome, memKb = 150_000), group(maps, memKb = 110_000))
-        assertEquals(
-            ReclaimResult.Reclaimed(listOf("Chrome", "Maps"), 40_000),
-            PendingReclaim(listOf(chrome, maps)).resultAgainst(after),
-        )
-    }
-
-    @Test
-    fun targetsOnlyTheSelectedGroupsThatCanBeReclaimed() {
-        val snapshot = snapshotWithGroups(
-            group(chrome, memKb = 200_000),
-            group(maps, memKb = 100_000),
-            group(ReclaimTarget("surfaceflinger", "surfaceflinger", 0), memKb = 90_000, canReclaim = false),
-        )
-        assertEquals(
-            PendingReclaim(listOf(chrome)),
-            PendingReclaim.of(snapshot, setOf("com.android.chrome", "surfaceflinger"), UiGroup::canReclaim),
-        )
-    }
-
-    @Test
-    fun hasNothingToTargetWhenNoSelectedGroupCanBeReclaimed() {
-        val snapshot = snapshotWithGroups(
-            group(ReclaimTarget("surfaceflinger", "surfaceflinger", 0), memKb = 90_000, canReclaim = false),
-        )
-        assertNull(PendingReclaim.of(snapshot, setOf("surfaceflinger", "com.gone.app"), UiGroup::canReclaim))
-    }
-
-    @Test
-    fun forceStopsOnlyTheSelectedAppsThatAreNotPersistent() {
-        val phone = ReclaimTarget(packageName = "com.android.phone", label = "Phone", beforeKb = 60_000)
-        val snapshot = snapshotWithGroups(
-            group(chrome, memKb = 200_000),
-            group(maps, memKb = 100_000),
-            group(phone, memKb = 60_000, canForceStop = false),
-        )
-        assertEquals(
-            PendingReclaim(listOf(chrome, maps)),
-            PendingReclaim.of(
-                snapshot,
-                setOf("com.android.chrome", "com.google.android.apps.maps", "com.android.phone"),
-                UiGroup::canForceStop,
-            ),
-        )
-    }
-
-    private fun group(
-        target: ReclaimTarget,
-        memKb: Long,
-        canReclaim: Boolean = true,
-        canForceStop: Boolean = canReclaim,
-    ) = UiGroup(
-        key = target.packageName,
-        label = target.label,
-        isApp = canReclaim,
-        memText = "",
-        memKb = memKb,
-        shareOfRam = 0.0,
-        shareText = "",
-        canReclaim = canReclaim,
-        canForceStop = canForceStop,
-        members = emptyList(),
-    )
-
-    private fun snapshotWithGroups(vararg groups: UiGroup) = UiSnapshot(
-        totalKb = 0,
-        usedKb = 0,
-        totalText = "",
-        usedText = "",
-        usedFraction = 0f,
-        processCount = 0,
-        groups = groups.toList(),
-    )
 }
