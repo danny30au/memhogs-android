@@ -16,11 +16,14 @@ import dev.collinsthomas.memhogs.ui.LoadError
 import dev.collinsthomas.memhogs.ui.MemhogsUiState
 import dev.collinsthomas.memhogs.ui.PendingReclaim
 import dev.collinsthomas.memhogs.ui.UiGroup
-import dev.collinsthomas.memhogs.ui.UiSnapshot
 import dev.collinsthomas.memhogs.ui.toUiSnapshot
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -36,6 +39,8 @@ class MemhogsViewModel(application: Application) :
     AndroidViewModel(application),
     ShizukuConnection.Listener {
 
+    private data class AppMeta(val label: String?, val isPersistent: Boolean)
+
     private val packageManager = application.packageManager
     private val activityManager = application.getSystemService(ActivityManager::class.java)
     private val shizuku = ShizukuConnection(this)
@@ -43,27 +48,40 @@ class MemhogsViewModel(application: Application) :
     private val mutableState = MutableStateFlow(MemhogsUiState())
     val state: StateFlow<MemhogsUiState> = mutableState.asStateFlow()
 
+    // Caches avoid repeated PackageManager Binder IPCs across refreshes
+    private val appMetaCache = ConcurrentHashMap<String, AppMeta>()
+    private val uidPackageCache = ConcurrentHashMap<Int, String>()
+
     private var pendingReclaim: PendingReclaim? = null
     private var reclaimMessageJob: Job? = null
+    private var snapshotJob: Job? = null
 
     init {
         shizuku.start()
     }
 
     fun onResume(animationsEnabled: Boolean) {
-        mutableState.update {
-            it.copy(
-                motion = animationsEnabled,
-                shizukuInstalled = isInstalled(SHIZUKU_PACKAGE),
-                gauge = readGauge(),
-            )
-        }
         shizuku.evaluateAccess()
+        viewModelScope.launch {
+            val (installed, gauge) = withContext(Dispatchers.IO) {
+                isInstalled(SHIZUKU_PACKAGE) to readGauge()
+            }
+            mutableState.update {
+                it.copy(
+                    motion = animationsEnabled,
+                    shizukuInstalled = installed,
+                    gauge = gauge,
+                )
+            }
+        }
     }
 
     fun refresh() {
-        mutableState.update { it.copy(gauge = readGauge(), error = null) }
         shizuku.evaluateAccess()
+        viewModelScope.launch {
+            val gauge = withContext(Dispatchers.IO) { readGauge() }
+            mutableState.update { it.copy(gauge = gauge, error = null) }
+        }
         loadSnapshot()
     }
 
@@ -90,7 +108,13 @@ class MemhogsViewModel(application: Application) :
         pendingReclaim = pending
         viewModelScope.launch {
             reportingFailures {
-                withContext(Dispatchers.IO) { pending.packageNames.forEach { shell.stop(it) } }
+                withContext(Dispatchers.IO) {
+                    coroutineScope {
+                        pending.packageNames.map { pkg ->
+                            async { shell.stop(pkg) }
+                        }.awaitAll()
+                    }
+                }
                 delay(RECLAIM_SETTLE_MILLIS)
                 loadSnapshot()
             }
@@ -119,43 +143,67 @@ class MemhogsViewModel(application: Application) :
 
     private fun loadSnapshot() {
         val shell = shizuku.shell ?: return
-        if (state.value.refreshing) return
+        if (snapshotJob?.isActive == true) return
         mutableState.update { it.copy(refreshing = true, error = null) }
-        viewModelScope.launch {
-            reportingFailures { measure(shell) }
-            mutableState.update { it.copy(refreshing = false) }
+        snapshotJob = viewModelScope.launch {
+            try {
+                reportingFailures { measure(shell) }
+            } finally {
+                mutableState.update { it.copy(refreshing = false) }
+            }
         }
     }
 
     private suspend fun measure(shell: IShellService) {
-        val (meminfo, activityProcesses) = withContext(Dispatchers.IO) {
-            shell.meminfo() to shell.activityProcesses()
+        val (meminfo, activityProcesses, gauge) = withContext(Dispatchers.IO) {
+            coroutineScope {
+                val meminfoDeferred = async { shell.meminfo() }
+                val processesDeferred = async { shell.activityProcesses() }
+                val gaugeDeferred = async { readGauge() }
+                Triple(
+                    meminfoDeferred.await(),
+                    processesDeferred.await(),
+                    gaugeDeferred.await(),
+                )
+            }
         }
-        val parsed = MeminfoParser.parse(meminfo)
-        if (parsed.processes.isEmpty()) {
-            mutableState.update { it.copy(error = LoadError.EmptyMeminfo) }
-            return
-        }
+
         val snapshot = withContext(Dispatchers.Default) {
+            val parsed = MeminfoParser.parse(meminfo)
+            if (parsed.processes.isEmpty()) return@withContext null
+
+            val hostPackages = hostPackagesOfIsolatedProcesses(activityProcesses)
             parsed.toUiSnapshot(
-                appLabelOf = ::appLabel,
+                appLabelOf = { appMeta(it).label },
                 ownPackage = BuildConfig.APPLICATION_ID,
-                isPersistentApp = ::isPersistentApp,
-                hostPackageOfPid = hostPackagesOfIsolatedProcesses(activityProcesses),
+                isPersistentApp = { appMeta(it).isPersistent },
+                hostPackageOfPid = hostPackages,
             )
         }
-        mutableState.update { it.copy(snapshot = snapshot) }
-        resolvePendingReclaim(snapshot)
-    }
 
-    private fun resolvePendingReclaim(snapshot: UiSnapshot) {
-        val pending = pendingReclaim ?: return
+        if (snapshot == null) {
+            mutableState.update { it.copy(gauge = gauge, error = LoadError.EmptyMeminfo) }
+            return
+        }
+
+        val pending = pendingReclaim
         pendingReclaim = null
-        mutableState.update { it.copy(reclaimResult = pending.resultAgainst(snapshot)) }
-        reclaimMessageJob?.cancel()
-        reclaimMessageJob = viewModelScope.launch {
-            delay(RECLAIM_MESSAGE_MILLIS)
-            mutableState.update { it.copy(reclaimResult = null) }
+        val reclaimResult = pending?.resultAgainst(snapshot)
+
+        mutableState.update {
+            it.copy(
+                gauge = gauge,
+                snapshot = snapshot,
+                reclaimResult = reclaimResult ?: it.reclaimResult,
+            )
+        }
+
+        if (reclaimResult != null) {
+            reclaimMessageJob?.cancel()
+            reclaimMessageJob = viewModelScope.launch {
+                delay(RECLAIM_MESSAGE_MILLIS)
+                mutableState.update { it.copy(reclaimResult = null) }
+            }
         }
     }
 
@@ -180,24 +228,42 @@ class MemhogsViewModel(application: Application) :
         return Gauge(totalBytes = info.totalMem, availBytes = info.availMem, low = info.lowMemory)
     }
 
-    private fun hostPackagesOfIsolatedProcesses(activityProcesses: String): Map<Int, String> =
-        ActivityLruParser.hostUidsOfIsolatedProcesses(activityProcesses)
-            .mapNotNull { (pid, hostUid) -> packageOfUid(hostUid)?.let { pid to it } }
-            .toMap()
+    private fun hostPackagesOfIsolatedProcesses(activityProcesses: String): Map<Int, String> {
+        val hostUids = ActivityLruParser.hostUidsOfIsolatedProcesses(activityProcesses)
+        if (hostUids.isEmpty()) return emptyMap()
+        val result = HashMap<Int, String>(hostUids.size)
+        for ((pid, hostUid) in hostUids) {
+            val pkg = packageOfUid(hostUid)
+            if (pkg != null) result[pid] = pkg
+        }
+        return result
+    }
 
-    private fun packageOfUid(uid: Int): String? = packageManager.getPackagesForUid(uid)?.firstOrNull()
+    private fun packageOfUid(uid: Int): String? {
+        uidPackageCache[uid]?.let { return it }
+        val pkg = packageManager.getPackagesForUid(uid)?.firstOrNull() ?: return null
+        uidPackageCache[uid] = pkg
+        return pkg
+    }
 
-    private fun appLabel(packageName: String): String? =
-        applicationInfo(packageName)?.let { packageManager.getApplicationLabel(it).toString() }
+    private fun appMeta(packageName: String): AppMeta =
+        appMetaCache.computeIfAbsent(packageName) { pkg ->
+            val info = applicationInfo(pkg)
+            if (info == null) {
+                AppMeta(label = null, isPersistent = false)
+            } else {
+                AppMeta(
+                    label = packageManager.getApplicationLabel(info).toString(),
+                    isPersistent = (info.flags and ApplicationInfo.FLAG_PERSISTENT) != 0,
+                )
+            }
+        }
 
     private fun isInstalled(packageName: String): Boolean = applicationInfo(packageName) != null
 
-    private fun isPersistentApp(packageName: String): Boolean =
-        applicationInfo(packageName)?.let { it.flags and ApplicationInfo.FLAG_PERSISTENT != 0 } ?: false
-
     private fun applicationInfo(packageName: String): ApplicationInfo? = try {
         packageManager.getApplicationInfo(packageName, 0)
-    } catch (e: PackageManager.NameNotFoundException) {
+    } catch (_: PackageManager.NameNotFoundException) {
         null
     }
 }
