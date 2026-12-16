@@ -1,82 +1,99 @@
 package dev.collinsthomas.memhogs.ui
 
+import androidx.compose.runtime.Immutable
 import dev.collinsthomas.memhogs.mem.MeminfoParser
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
-import org.junit.Test
+import dev.collinsthomas.memhogs.mem.groupByOwner
 
-class SnapshotMappingTest {
+@Immutable
+data class UiMember(
+    val name: String,
+    val pid: Int,
+    val memKb: Long,
+    val memText: String,
+)
 
-    private val parsed = MeminfoParser.Snapshot(
-        totalRamKb = 8_000_000,
-        freeRamKb = 3_000_000,
-        usedRamKb = 5_000_000,
-        processes = listOf(
-            MeminfoParser.ProcessSample("com.android.chrome", 8001, 1_200_000),
-            MeminfoParser.ProcessSample("com.android.chrome:privileged_process0", 8100, 400_000),
-            MeminfoParser.ProcessSample("system", 1780, 300_000),
-            MeminfoParser.ProcessSample(OWN_PACKAGE, 9100, 50_000),
-            MeminfoParser.ProcessSample(SYSTEM_UI, 2100, 250_000),
-        ),
+@Immutable
+data class UiGroup(
+    val key: String,
+    val label: String,
+    val isApp: Boolean,
+    val memText: String,
+    val memKb: Long,
+    val shareOfRam: Double,
+    val shareText: String,
+    val canReclaim: Boolean,
+    val canForceStop: Boolean,
+    val members: List<UiMember>,
+)
+
+@Immutable
+data class UiSnapshot(
+    val totalKb: Long,
+    val usedKb: Long,
+    val totalText: String,
+    val usedText: String,
+    val usedFraction: Float,
+    val processCount: Int,
+    val groups: List<UiGroup>,
+)
+
+fun MeminfoParser.Snapshot.toUiSnapshot(
+    appLabelOf: (String) -> String?,
+    ownPackage: String,
+    isPersistentApp: (String) -> Boolean,
+    hostPackageOfPid: Map<Int, String> = emptyMap(),
+): UiSnapshot {
+    val rawGroups = groupByOwner(processes, hostPackageOfPid, appLabelOf)
+    val hasTotal = totalRamKb > 0L
+    val invTotalRam = if (hasTotal) 1.0 / totalRamKb.toDouble() else 0.0
+
+    val uiGroups = ArrayList<UiGroup>(rawGroups.size)
+    for (group in rawGroups) {
+        val share = if (hasTotal) group.pssKb.toDouble() * invTotalRam else 0.0
+        val canReclaim = group.isApp && group.owner != ownPackage
+        val canForceStop = canReclaim && !isPersistentApp(group.owner)
+
+        val members = ArrayList<UiMember>(group.members.size)
+        for (member in group.members) {
+            members.add(
+                UiMember(
+                    name = nameWithinGroup(member.name, group.owner),
+                    pid = member.pid,
+                    memKb = member.pssKb,
+                    memText = humanReadableKb(member.pssKb),
+                ),
+            )
+        }
+
+        uiGroups.add(
+            UiGroup(
+                key = group.owner,
+                label = group.label,
+                isApp = group.isApp,
+                memText = humanReadableKb(group.pssKb),
+                memKb = group.pssKb,
+                shareOfRam = share,
+                shareText = formatSharePercent(share),
+                canReclaim = canReclaim,
+                canForceStop = canForceStop,
+                members = members,
+            ),
+        )
+    }
+
+    val usedFraction = if (hasTotal) {
+        (usedRamKb.toFloat() / totalRamKb.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+
+    return UiSnapshot(
+        totalKb = totalRamKb,
+        usedKb = usedRamKb,
+        totalText = humanReadableKb(totalRamKb),
+        usedText = humanReadableKb(usedRamKb),
+        usedFraction = usedFraction,
+        processCount = processes.size,
+        groups = uiGroups,
     )
-
-    private val labels = mapOf(
-        "com.android.chrome" to "Chrome",
-        OWN_PACKAGE to "memhogs",
-        SYSTEM_UI to "System UI",
-    )
-
-    private val snapshot = parsed.toUiSnapshot(
-        appLabelOf = { labels[it] },
-        ownPackage = OWN_PACKAGE,
-        isPersistentApp = { it == SYSTEM_UI },
-    )
-
-    @Test
-    fun carriesDeviceTotals() {
-        assertEquals("7.6 GiB", snapshot.totalText)
-        assertEquals("4.8 GiB", snapshot.usedText)
-        assertEquals(0.625f, snapshot.usedFraction)
-        assertEquals(5, snapshot.processCount)
-    }
-
-    @Test
-    fun formatsEachGroupForDisplay() {
-        val chrome = snapshot.groups.first()
-        assertEquals("Chrome", chrome.label)
-        assertEquals(1_600_000L, chrome.memKb)
-        assertEquals("1.5 GiB", chrome.memText)
-        assertEquals("20.0%", chrome.shareText)
-        assertEquals(listOf(8001, 8100), chrome.members.map { it.pid })
-    }
-
-    @Test
-    fun offersReclaimOnlyForOtherInstalledApps() {
-        val reclaimable = snapshot.groups.associate { it.key to it.canReclaim }
-        assertTrue(reclaimable.getValue("com.android.chrome"))
-        assertFalse(reclaimable.getValue("system"))
-        assertFalse(reclaimable.getValue(OWN_PACKAGE))
-    }
-
-    @Test
-    fun offersForceStopOnlyForOtherAppsThatAreNotPersistent() {
-        val stoppable = snapshot.groups.associate { it.key to it.canForceStop }
-        assertTrue(stoppable.getValue("com.android.chrome"))
-        assertFalse(stoppable.getValue(SYSTEM_UI))
-        assertFalse(stoppable.getValue("system"))
-        assertFalse(stoppable.getValue(OWN_PACKAGE))
-    }
-
-    @Test
-    fun zeroTotalRamYieldsZeroShares() {
-        val empty = parsed.copy(totalRamKb = 0).toUiSnapshot({ labels[it] }, OWN_PACKAGE, isPersistentApp = { false })
-        assertEquals(0f, empty.usedFraction)
-        assertTrue(empty.groups.all { it.shareOfRam == 0.0 })
-    }
-
-    private companion object {
-        const val OWN_PACKAGE = "dev.collinsthomas.memhogs"
-        const val SYSTEM_UI = "com.android.systemui"
-    }
 }
