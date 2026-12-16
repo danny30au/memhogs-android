@@ -4,7 +4,7 @@ interface IShellService {
     // Transaction code reserved by Shizuku for tearing down user services.
     void destroy() = 16777114;
 
-    void exit() = 1;
+    oneway void exit() = 1;
 
     String meminfo() = 3;
 
