@@ -6,11 +6,13 @@ plugins {
     id("org.jlleitschuh.gradle.ktlint")
 }
 
-fun optionalProperties(file: File) = Properties().apply {
-    if (file.exists()) file.inputStream().use { load(it) }
+val releaseSigning = Properties().apply {
+    providers.fileContents(rootProject.layout.projectDirectory.file("keystore.properties"))
+        .asText
+        .orNull
+        ?.reader()
+        ?.use(::load)
 }
-
-val releaseSigning = optionalProperties(rootProject.file("keystore.properties"))
 
 android {
     namespace = "dev.collinsthomas.memhogs"
@@ -24,6 +26,11 @@ android {
         versionName = "0.3.0"
     }
 
+    androidResources {
+        // Drops unused library translations from resources.arsc (add more if localized)
+        localeFilters += "en"
+    }
+
     buildFeatures {
         compose = true
         aidl = true
@@ -33,6 +40,26 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
+    }
+
+    packaging {
+        resources {
+            excludes += setOf(
+                "/META-INF/{AL2.0,LGPL2.1}",
+                "/META-INF/*.version",
+                "/META-INF/*.kotlin_module",
+                "/META-INF/LICENSE*",
+                "/META-INF/NOTICE*",
+                "/kotlin/**",
+                "/DebugProbesKt.bin",
+                "/kotlin-tooling-metadata.json",
+            )
+        }
     }
 
     signingConfigs {
@@ -61,6 +88,21 @@ android {
     }
 }
 
+kotlin {
+    compilerOptions {
+        freeCompilerArgs.addAll(
+            "-Xno-param-assertions",
+            "-Xno-call-assertions",
+            "-Xno-receiver-assertions",
+        )
+    }
+}
+
+composeCompiler {
+    includeSourceInformation = false
+    includeTraceMarkers = false
+}
+
 dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2026.09.00")
     implementation(composeBom)
@@ -70,6 +112,7 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-core")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.11.0")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.0")
     implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.11.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
 
