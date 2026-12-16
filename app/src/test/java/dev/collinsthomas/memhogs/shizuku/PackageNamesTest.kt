@@ -8,23 +8,48 @@ class PackageNamesTest {
 
     @Test
     fun acceptsRealPackageNames() {
-        assertTrue(isValidPackageName("com.android.chrome"))
-        assertTrue(isValidPackageName("com.google.android.gms"))
-        assertTrue(isValidPackageName("org.mozilla.firefox_beta"))
+        val valid = listOf(
+            "com.android.chrome",
+            "com.google.android.gms",
+            "org.mozilla.firefox_beta",
+            "com.Example.App2",
+        )
+        for (name in valid) {
+            assertTrue("Expected valid: $name", isValidPackageName(name))
+        }
     }
 
     @Test
     fun rejectsNamesThatAreNotPackages() {
-        assertFalse(isValidPackageName("system"))
-        assertFalse(isValidPackageName(""))
-        assertFalse(isValidPackageName("com.android.chrome:sandboxed_process0"))
-        assertFalse(isValidPackageName("1com.example"))
+        val invalid = listOf(
+            "system",
+            "",
+            " ",
+            ".com.example",
+            "com.example.",
+            "com..example",
+            "com.android.chrome:sandboxed_process0",
+            "1com.example",
+            "com.1example",
+            " com.example",
+            "com.example ",
+        )
+        for (name in invalid) {
+            assertFalse("Expected invalid: $name", isValidPackageName(name))
+        }
     }
 
     @Test
     fun rejectsShellMetacharacters() {
-        assertFalse(isValidPackageName("com.example; reboot"))
-        assertFalse(isValidPackageName("com.example && rm -rf /sdcard"))
-        assertFalse(isValidPackageName("com.example\$(id)"))
+        val invalid = listOf(
+            "com.example; reboot",
+            "com.example && rm -rf /sdcard",
+            "com.example\$(id)",
+            "com.example\n",
+            "com.example\nreboot",
+        )
+        for (name in invalid) {
+            assertFalse("Expected invalid: $name", isValidPackageName(name))
+        }
     }
 }
