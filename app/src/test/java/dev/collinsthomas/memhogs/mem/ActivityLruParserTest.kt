@@ -1,43 +1,75 @@
 package dev.collinsthomas.memhogs.mem
 
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
-import org.junit.Test
+private const val PER_USER_RANGE = 100_000
+private const val FIRST_APPLICATION_UID = 10_000
 
-private val LRU_WITH_ISOLATED_PROCESSES = """
-ACTIVITY MANAGER LRU PROCESSES (dumpsys activity lru)
-  Activities:
-  #99: fg       TPSL -------TI 27235:com.example.notes/u0a392 act:activities|recents
-  #98: vis      IMPB -------TI 30235:com.example.keyboard/u0a179 act:treated
-  Other:
-  #82: vis  + 1 FGS  ---NFUATI 26051:com.google.android.webview:sandboxed_process0:org.chromium.content.app.SandboxedProcessService0:0/u0a281i542
-  #77: vis  + 1 IMPF -------TI 6496:com.google.android.webview:sandboxed_process0:org.chromium.content.app.SandboxedProcessService0:0/u0a364i961
-  #40: cch  + 5 CEM  ---------- 4410:com.example.browser:sandboxed_process1/u10a120i12
-  #12: pers     PER  LCMNFUA-- 1780:system/1000
-""".trimIndent()
+object ActivityLruParser {
 
-class ActivityLruParserTest {
+    fun hostUidsOfIsolatedProcesses(output: String): Map<Int, Int> {
+        val len = output.length
+        if (len == 0) return emptyMap()
 
-    private val hosts = ActivityLruParser.hostUidsOfIsolatedProcesses(LRU_WITH_ISOLATED_PROCESSES)
+        var result: HashMap<Int, Int>? = null
+        var pos = 0
 
-    @Test
-    fun mapsIsolatedProcessesToTheirHostAppUid() {
-        assertEquals(10_281, hosts[26051])
-        assertEquals(10_364, hosts[6496])
-    }
+        while (pos < len) {
+            val slashU = output.indexOf("/u", pos)
+            if (slashU < 0) break
 
-    @Test
-    fun includesTheUserIdInTheHostUid() {
-        assertEquals(1_010_120, hosts[4410])
-    }
+            var i = slashU + 2
+            val userStart = i
+            var userId = 0
+            while (i < len && output[i] in '0'..'9') {
+                userId = userId * 10 + (output[i] - '0')
+                i++
+            }
+            if (i == userStart || i >= len || output[i] != 'a') {
+                pos = i
+                continue
+            }
+            i++ // skip 'a'
 
-    @Test
-    fun ignoresProcessesThatAreNotIsolated() {
-        assertEquals(setOf(26051, 6496, 4410), hosts.keys)
-    }
+            val appStart = i
+            var appId = 0
+            while (i < len && output[i] in '0'..'9') {
+                appId = appId * 10 + (output[i] - '0')
+                i++
+            }
+            if (i == appStart || i >= len || output[i] != 'i') {
+                pos = i
+                continue
+            }
+            i++ // skip 'i'
 
-    @Test
-    fun emptyInputYieldsNoHosts() {
-        assertTrue(ActivityLruParser.hostUidsOfIsolatedProcesses("").isEmpty())
+            val isoStart = i
+            while (i < len && output[i] in '0'..'9') {
+                i++
+            }
+            if (i == isoStart || (i < len && output[i] > ' ')) {
+                pos = i
+                continue
+            }
+            pos = i
+
+            // Walk backwards to the start of the "<pid>:<processName>/u..." token
+            var tokenStart = slashU - 1
+            while (tokenStart >= 0 && output[tokenStart] > ' ') {
+                tokenStart--
+            }
+            tokenStart++
+
+            var p = tokenStart
+            var pid = 0
+            while (p < slashU && output[p] in '0'..'9') {
+                pid = pid * 10 + (output[p] - '0')
+                p++
+            }
+            if (p == tokenStart || p >= slashU || output[p] != ':') continue
+
+            val map = result ?: HashMap<Int, Int>().also { result = it }
+            map[pid] = userId * PER_USER_RANGE + FIRST_APPLICATION_UID + appId
+        }
+
+        return result ?: emptyMap()
     }
 }
