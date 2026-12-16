@@ -26,32 +26,47 @@ class ShizukuConnection(private val listener: Listener) {
         fun onShellTimedOut()
     }
 
+    @Volatile
     var shell: IShellService? = null
         private set
 
+    private var lastAccess: ShizukuAccess? = null
     private var awaitingShell = false
+    private var bound = false
+    private var stopped = false
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private val shellStartTimedOut = Runnable {
+        if (!awaitingShell) return@Runnable
         awaitingShell = false
+        unbindShell()
         listener.onShellTimedOut()
     }
 
-    private val serviceArgs = Shizuku.UserServiceArgs(
-        ComponentName(BuildConfig.APPLICATION_ID, ShellService::class.java.name),
-    )
-        .daemon(false)
-        .processNameSuffix("shell")
-        .debuggable(BuildConfig.DEBUG)
-        .version(BuildConfig.VERSION_CODE)
+    private val serviceArgs by lazy {
+        Shizuku.UserServiceArgs(
+            ComponentName(BuildConfig.APPLICATION_ID, ShellService::class.java.name),
+        )
+            .daemon(false)
+            .processNameSuffix("shell")
+            .debuggable(BuildConfig.DEBUG)
+            .version(BuildConfig.VERSION_CODE)
+    }
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
             stopAwaitingShell()
+            if (stopped || !binder.pingBinder()) {
+                unbindShell()
+                return
+            }
             shell = IShellService.Stub.asInterface(binder)
             listener.onShellConnected()
         }
 
         override fun onServiceDisconnected(name: ComponentName) {
+            stopAwaitingShell()
+            bound = false
             shell = null
         }
     }
@@ -59,58 +74,86 @@ class ShizukuConnection(private val listener: Listener) {
     private val binderReceived = Shizuku.OnBinderReceivedListener { evaluateAccess() }
     private val binderDead = Shizuku.OnBinderDeadListener {
         stopAwaitingShell()
+        bound = false
         shell = null
         evaluateAccess()
     }
-    private val permissionResult = Shizuku.OnRequestPermissionResultListener { _, _ -> evaluateAccess() }
+    private val permissionResult = Shizuku.OnRequestPermissionResultListener { requestCode, _ ->
+        if (requestCode == PERMISSION_REQUEST_CODE) evaluateAccess()
+    }
 
     fun start() {
+        stopped = false
         Shizuku.addBinderReceivedListenerSticky(binderReceived)
         Shizuku.addBinderDeadListener(binderDead)
         Shizuku.addRequestPermissionResultListener(permissionResult)
     }
 
     fun stop() {
+        stopped = true
         stopAwaitingShell()
         Shizuku.removeBinderReceivedListener(binderReceived)
         Shizuku.removeBinderDeadListener(binderDead)
         Shizuku.removeRequestPermissionResultListener(permissionResult)
-        if (shell != null) unbindShell()
+        if (bound || shell != null) unbindShell()
     }
 
     fun requestPermission() {
-        Shizuku.requestPermission(PERMISSION_REQUEST_CODE)
+        if (Shizuku.pingBinder() && !Shizuku.isPreV11()) {
+            Shizuku.requestPermission(PERMISSION_REQUEST_CODE)
+        } else {
+            evaluateAccess()
+        }
     }
 
     fun evaluateAccess() {
+        if (stopped) return
         val access = currentAccess()
-        listener.onAccessChanged(access)
-        if (access == ShizukuAccess.READY && shell == null && !awaitingShell) bindShell()
+        if (access != lastAccess) {
+            lastAccess = access
+            listener.onAccessChanged(access)
+        }
+        if (access == ShizukuAccess.READY) {
+            val current = shell
+            if (current != null && !current.asBinder().isBinderAlive) {
+                shell = null
+                bound = false
+            }
+            if (shell == null && !awaitingShell) bindShell()
+        } else if (bound || shell != null || awaitingShell) {
+            stopAwaitingShell()
+            unbindShell()
+        }
     }
 
     private fun currentAccess(): ShizukuAccess = when {
-        !Shizuku.pingBinder() -> ShizukuAccess.NOT_RUNNING
+        !Shizuku.pingBinder() || Shizuku.isPreV11() -> ShizukuAccess.NOT_RUNNING
         Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED -> ShizukuAccess.READY
         else -> ShizukuAccess.NEEDS_PERMISSION
     }
 
     private fun bindShell() {
+        if (stopped || bound) return
         try {
-            Shizuku.bindUserService(serviceArgs, serviceConnection)
+            bound = true
             awaitingShell = true
             mainHandler.postDelayed(shellStartTimedOut, SHELL_START_TIMEOUT_MILLIS)
+            Shizuku.bindUserService(serviceArgs, serviceConnection)
         } catch (e: RuntimeException) {
+            bound = false
+            stopAwaitingShell()
             listener.onShellFailed(e)
         }
     }
 
     private fun unbindShell() {
+        bound = false
+        shell = null
         try {
             Shizuku.unbindUserService(serviceArgs, serviceConnection, true)
         } catch (e: RuntimeException) {
             Log.w(TAG, "Shizuku was gone before the shell could be unbound", e)
         }
-        shell = null
     }
 
     private fun stopAwaitingShell() {
