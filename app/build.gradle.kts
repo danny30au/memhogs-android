@@ -17,11 +17,12 @@ val releaseSigning = Properties().apply {
 android {
     namespace = "dev.collinsthomas.memhogs"
     compileSdk = 37
+    buildToolsVersion = "37.0.0"
 
     defaultConfig {
         applicationId = "dev.collinsthomas.memhogs"
-        minSdk = 26
-        targetSdk = 35
+        minSdk = 37
+        targetSdk = 37
         versionCode = 3
         versionName = "0.3.0"
     }
@@ -38,8 +39,8 @@ android {
     }
 
     compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
+        sourceCompatibility = JavaVersion.VERSION_24
+        targetCompatibility = JavaVersion.VERSION_24
     }
 
     dependenciesInfo {
