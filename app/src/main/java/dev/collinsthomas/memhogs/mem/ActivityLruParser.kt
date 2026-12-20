@@ -85,6 +85,5 @@ object ActivityLruParser {
         return result ?: emptyMap()
     }
 
-    private fun hostUid(userId: Int, appId: Int): Int =
-        userId * PER_USER_UID_RANGE + FIRST_APP_UID + appId
+    private fun hostUid(userId: Int, appId: Int): Int = userId * PER_USER_UID_RANGE + FIRST_APP_UID + appId
 }

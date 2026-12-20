@@ -8,8 +8,7 @@ value class Kibibytes(val value: Long) : Comparable<Kibibytes> {
 
     override fun compareTo(other: Kibibytes): Int = value.compareTo(other.value)
 
-    fun fractionOf(total: Kibibytes): Double =
-        if (total.value > 0L) value.toDouble() / total.value.toDouble() else 0.0
+    fun fractionOf(total: Kibibytes): Double = if (total.value > 0L) value.toDouble() / total.value.toDouble() else 0.0
 
     companion object {
         val ZERO = Kibibytes(0L)

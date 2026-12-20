@@ -100,9 +100,10 @@ class ShellService : IShellService.Stub() {
         return compactMeminfo(raw)
     }
 
-    override fun activityProcesses(): String =
-        dumpService("activity", "lru")
+    override fun activityProcesses(): String {
+        return dumpService("activity", "lru")
             ?: execute("dumpsys", "activity", "lru", initialBufferBytes = DUMP_INITIAL_BYTES)
+    }
 
     override fun killBackgroundProcesses(packageName: String) {
         val pkg = PackageName.parse(packageName).value
