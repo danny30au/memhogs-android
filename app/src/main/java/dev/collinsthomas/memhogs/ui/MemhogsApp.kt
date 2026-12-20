@@ -32,7 +32,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import dev.collinsthomas.memhogs.R
-import dev.collinsthomas.memhogs.shizuku.ShizukuAccess
+import dev.collinsthomas.memhogs.shell.RootAccess
 import kotlinx.coroutines.delay
 
 private const val LIVE_REFRESH_INTERVAL_MILLIS = 5_000L
@@ -41,9 +41,6 @@ private const val LIVE_REFRESH_INTERVAL_MILLIS = 5_000L
 fun MemhogsApp(
     state: MemhogsUiState,
     onRefresh: () -> Unit,
-    onRequestPermission: () -> Unit,
-    onOpenShizuku: () -> Unit,
-    onGetShizuku: () -> Unit,
     onReclaim: (Set<String>) -> Unit,
     onForceStop: (Set<String>) -> Unit,
 ) {
@@ -54,7 +51,7 @@ fun MemhogsApp(
             var live by rememberSaveable { mutableStateOf(false) }
             val lifecycleOwner = LocalLifecycleOwner.current
             LaunchedEffect(live, access, lifecycleOwner) {
-                if (!live || access != ShizukuAccess.READY) return@LaunchedEffect
+                if (!live || access != RootAccess.READY) return@LaunchedEffect
                 lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                     while (true) {
                         onRefresh()
@@ -74,8 +71,8 @@ fun MemhogsApp(
                     snapshot = state.snapshot,
                     gauge = state.gauge,
                     refreshing = state.refreshing,
-                    live = live && access == ShizukuAccess.READY,
-                    showLive = access == ShizukuAccess.READY,
+                    live = live && access == RootAccess.READY,
+                    showLive = access == RootAccess.READY,
                     motion = motion,
                     onRefresh = onRefresh,
                     onToggleLive = { live = !live },
@@ -94,18 +91,13 @@ fun MemhogsApp(
                     )
                 }
                 when (access) {
-                    ShizukuAccess.NOT_RUNNING -> SetupScreen(
-                        state.shizukuInstalled,
-                        motion,
-                        onOpenShizuku,
-                        onGetShizuku,
-                        onRefresh,
-                    )
-                    ShizukuAccess.NEEDS_PERMISSION -> PermissionScreen(motion, onRequestPermission)
-                    ShizukuAccess.READY -> when {
+                    RootAccess.CHECKING -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        EatingLoader(motion)
+                    }
+                    RootAccess.DENIED -> RootRequiredScreen(motion, onRefresh)
+                    RootAccess.READY -> when {
                         state.error != null -> ErrorScreen(
                             state.error.message(),
-                            state.error.hint(),
                             motion,
                             onRefresh,
                         )
@@ -136,12 +128,5 @@ internal fun appsSubject(labels: List<String>): String =
 @Composable
 private fun LoadError.message(): String = when (this) {
     LoadError.EmptyMeminfo -> stringResource(R.string.error_empty_meminfo)
-    LoadError.ShellDidNotStart -> stringResource(R.string.error_shell_did_not_start)
     is LoadError.Failed -> detail
-}
-
-@Composable
-private fun LoadError.hint(): String? = when (this) {
-    LoadError.ShellDidNotStart -> stringResource(R.string.error_shell_did_not_start_hint)
-    LoadError.EmptyMeminfo, is LoadError.Failed -> null
 }

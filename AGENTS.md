@@ -1,6 +1,6 @@
 # memhogs for Android
 
-Kotlin + Compose app that ranks Android apps by memory (PSS) using a Shizuku shell.
+Kotlin + Compose app that ranks Android apps by memory (PSS) using a root shell (`topjohnwu/libsu`).
 
 - Before moving code or adding a file, read `ARCHITECTURE.md`. It covers packages, dependency direction, and the reasons behind the design.
 - Before writing code, read `CONTRIBUTING.md#code-standards`. It covers comments, errors, the privileged shell, strings, motion, palette, and dependencies.
