@@ -9,21 +9,28 @@ sandboxed renderers count toward Chrome, not toward twelve rows of
 <p>
   <img src="docs/screenshot-list.png" width="270" alt="memhogs showing apps ranked by memory with proportional bars" />
   <img src="docs/screenshot-expanded.png" width="270" alt="an expanded app after reclaiming 120.7 MiB from Google" />
-  <img src="docs/screenshot-setup.png" width="270" alt="the terminal-style setup screen shown before root access is granted" />
+  <img src="docs/screenshot-setup.png" width="270" alt="the terminal-style setup screen shown before Shizuku is running" />
 </p>
 
-## Why it needs root
+## Why it needs Shizuku
 
 Android does not let a normal app see other apps' memory. That is why
 every "RAM monitor" on the Play Store shows one total and nothing else.
-memhogs runs `dumpsys meminfo` through a persistent superuser shell
-powered by [topjohnwu/libsu](https://github.com/topjohnwu/libsu):
+memhogs reads per-app memory the same way a USB debugger would, through
+[Shizuku](https://shizuku.rikka.app/), which grants shell-level access
+without root:
 
-1. Use a rooted device (Magisk, KernelSU, or APatch).
-2. Open memhogs and grant superuser access when prompted.
+1. Install Shizuku from the Play Store, or from its
+   [GitHub releases page](https://github.com/RikkaApps/Shizuku/releases/latest)
+   if the Play Store reports it as incompatible with your device. That
+   happens on very new Android versions before the listing catches up;
+   the APK itself installs and works fine.
+2. In Shizuku, start the service. On Android 11+ this takes one tap via
+   wireless debugging; it survives until the next reboot.
+3. Open memhogs and grant it access when prompted.
 
-Without root access, memhogs still shows the device-wide used/total bar
-from public APIs and explains how to unlock per-app rankings.
+Without Shizuku, memhogs still shows the device-wide used/total bar from
+public APIs, and explains how to unlock the rest.
 
 ## What the numbers mean
 
@@ -43,7 +50,7 @@ uses to decide which app to kill under pressure.
 ## Reclaiming memory
 
 Expanding an app offers a reclaim button. It runs `cmd activity kill`
-through the root shell, which kills the app's background processes only: the
+through the Shizuku shell, which kills the app's background processes only: the
 same reclaim Android itself performs under memory pressure, so nothing
 in the foreground and no active service is touched. memhogs re-measures
 afterward and reports exactly how much came back. Apps the system
@@ -61,7 +68,8 @@ step-by-step walkthrough including the Shizuku setup. Store listings
 source either way, and the repo carries ready-to-submit F-Droid
 metadata in `fdroid/` for when that day comes.
 
-Requires Android 8.0 or newer and root access (Magisk, KernelSU, or APatch).
+Requires Android 8.0 or newer. The full experience requires the Shizuku
+service to be running.
 
 ## Building
 
@@ -74,7 +82,7 @@ Needs JDK 24 or newer. See [CONTRIBUTING.md](CONTRIBUTING.md) for the full
 check CI runs and the code standards, and [ARCHITECTURE.md](ARCHITECTURE.md)
 for how the pieces fit.
 
-Kotlin and Jetpack Compose, with `topjohnwu/libsu` as the only non-AndroidX
+Kotlin and Jetpack Compose, with the Shizuku API as the only non-AndroidX
 dependency.
 
 ## License

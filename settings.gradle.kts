@@ -23,14 +23,6 @@ dependencyResolutionManagement {
             }
         }
         mavenCentral()
-        exclusiveContent {
-            forRepository {
-                maven("https://jitpack.io")
-            }
-            filter {
-                includeGroup("com.github.topjohnwu.libsu")
-            }
-        }
     }
 }
 

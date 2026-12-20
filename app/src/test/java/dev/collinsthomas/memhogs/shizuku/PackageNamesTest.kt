@@ -1,4 +1,4 @@
-package dev.collinsthomas.memhogs.shell
+package dev.collinsthomas.memhogs.shizuku
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse

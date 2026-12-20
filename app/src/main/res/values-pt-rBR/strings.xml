@@ -45,11 +45,21 @@
     <string name="force_stop_explanation_several">fecha os apps mesmo se estiverem abertos e para os serviços deles. alarmes, tarefas agendadas e notificações ficam desligados até você abrir cada app de novo.</string>
 
     <!-- Terminal transcripts are typed out line by line; keep lines under 42 characters. -->
-    <string name="setup_error">erro: acesso root necessário</string>
-    <string name="setup_explanation">o android esconde a memória de outros\napps. conceda acesso root (magisk,\nkernelsu ou apatch) para analisá-los.</string>
-    <string name="setup_steps">"  1. confirme que há root no aparelho\n  2. conceda superusuário ao memhogs\n  3. toque em tentar de novo abaixo"</string>
+    <string name="setup_error">erro: acesso ao shell necessário</string>
+    <string name="setup_explanation">o android esconde a memória dos outros\napps de apps comuns. o shizuku libera\ncomo um depurador usb faria. sem root.</string>
+    <string name="setup_steps">"  1. instale o shizuku\n  2. inicie o serviço (uma vez por boot)\n  3. volte aqui e conceda o acesso"</string>
+    <string name="setup_play_store_note">nota: se a play store disser que o\nshizuku é incompatível com seu android,\ninstale o apk das releases no github.</string>
+    <string name="setup_open_shizuku">abrir shizuku</string>
+    <string name="setup_get_shizuku">baixar shizuku · github</string>
+    <string name="setup_check_again">verificar de novo</string>
+
+    <string name="permission_status">rodando · memhogs sem autorização</string>
+    <string name="permission_explanation">falta um toque. conceda o acesso e todo\napp deste celular se alinha por memória.</string>
+    <string name="permission_grant">conceder acesso</string>
 
     <string name="error_line">erro: %1$s</string>
     <string name="error_empty_meminfo">o dumpsys não retornou dados por processo</string>
+    <string name="error_shell_did_not_start">o shizuku não iniciou o shell</string>
+    <string name="error_shell_did_not_start_hint">o shizuku está rodando, mas o shell do\nmemhogs nunca respondeu. alguns\nsistemas, como o hyperos 3, bloqueiam\nisso. reinicie o shizuku e tente de novo.</string>
     <string name="error_retry">tentar de novo</string>
 </resources>

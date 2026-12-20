@@ -1,3 +1,14 @@
+# Shizuku instantiates ShellService reflectively by class name (Context or no-arg ctor).
+# Keeping only constructors lets R8 inline, shrink, and obfuscate private helpers and fields.
+-keep class dev.collinsthomas.memhogs.shizuku.ShellService {
+    public <init>(...);
+}
+
+# Native Binder dispatches cross-process AIDL transactions into Stub.onTransact().
+-keepclassmembers class dev.collinsthomas.memhogs.IShellService$Stub {
+    public boolean onTransact(int, android.os.Parcel, android.os.Parcel, int);
+}
+
 # Flatten obfuscated packages and widen visibility for more aggressive cross-package inlining.
 -repackageclasses ''
 -allowaccessmodification

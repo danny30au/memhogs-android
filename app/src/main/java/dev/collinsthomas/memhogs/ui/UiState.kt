@@ -3,11 +3,12 @@ package dev.collinsthomas.memhogs.ui
 import androidx.compose.runtime.Immutable
 import dev.collinsthomas.memhogs.mem.Bytes
 import dev.collinsthomas.memhogs.mem.Kibibytes
-import dev.collinsthomas.memhogs.shell.RootAccess
+import dev.collinsthomas.memhogs.shizuku.ShizukuAccess
 
 @Immutable
 data class MemhogsUiState(
-    val access: RootAccess = RootAccess.CHECKING,
+    val access: ShizukuAccess = ShizukuAccess.NOT_RUNNING,
+    val shizukuInstalled: Boolean = false,
     val motion: Boolean = true,
     val gauge: Gauge? = null,
     val snapshot: UiSnapshot? = null,
@@ -49,6 +50,7 @@ data class UiMember(val name: String, val pid: Int, val memText: String)
 @Immutable
 sealed interface LoadError {
     data object EmptyMeminfo : LoadError
+    data object ShellDidNotStart : LoadError
     data class Failed(val detail: String) : LoadError
 }
 

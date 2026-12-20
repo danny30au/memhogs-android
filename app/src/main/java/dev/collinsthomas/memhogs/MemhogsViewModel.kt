@@ -8,8 +8,9 @@ import androidx.lifecycle.viewModelScope
 import dev.collinsthomas.memhogs.mem.ActivityLruParser
 import dev.collinsthomas.memhogs.mem.Bytes
 import dev.collinsthomas.memhogs.mem.MeminfoParser
-import dev.collinsthomas.memhogs.shell.RootAccess
-import dev.collinsthomas.memhogs.shell.RootShell
+import dev.collinsthomas.memhogs.shizuku.SHIZUKU_PACKAGE
+import dev.collinsthomas.memhogs.shizuku.ShizukuAccess
+import dev.collinsthomas.memhogs.shizuku.ShizukuConnection
 import dev.collinsthomas.memhogs.ui.Gauge
 import dev.collinsthomas.memhogs.ui.LoadError
 import dev.collinsthomas.memhogs.ui.MemhogsUiState
@@ -21,6 +22,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -28,17 +30,23 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
 private const val RECLAIM_SETTLE_MILLIS = 900L
 private const val RECLAIM_MESSAGE_MILLIS = 5_000L
+private const val MAX_CONCURRENT_STOPS = 4
 
-class MemhogsViewModel(application: Application) : AndroidViewModel(application) {
+class MemhogsViewModel(application: Application) :
+    AndroidViewModel(application),
+    ShizukuConnection.Listener {
 
     private data class InstalledApp(val info: ApplicationInfo, val isPersistent: Boolean)
 
     private val packageManager = application.packageManager
     private val activityManager = application.getSystemService(ActivityManager::class.java)
+    private val shizuku = ShizukuConnection(this)
 
     private val mutableState = MutableStateFlow(MemhogsUiState())
     val state: StateFlow<MemhogsUiState> = mutableState.asStateFlow()
@@ -48,73 +56,76 @@ class MemhogsViewModel(application: Application) : AndroidViewModel(application)
     private val labelCache = ConcurrentHashMap<String, String>()
     private val uidPackageCache = ConcurrentHashMap<Int, String>()
 
-    private var connectJob: Job? = null
     private var resumeJob: Job? = null
     private var reclaimMessageJob: Job? = null
     private var snapshotJob: Job? = null
     private var reclaimJob: Job? = null
 
     init {
-        connectRoot()
+        shizuku.start()
     }
 
     fun onResume(animationsEnabled: Boolean) {
+        shizuku.evaluateAccess()
         resumeJob?.cancel()
         resumeJob = viewModelScope.launch {
-            val gauge = withContext(Dispatchers.IO) {
-                refreshInstalledApps()
-                readGauge()
+            val (installed, gauge) = withContext(Dispatchers.IO) {
+                val apps = refreshInstalledApps()
+                (SHIZUKU_PACKAGE in apps) to readGauge()
             }
-            mutableState.update { it.copy(motion = animationsEnabled, gauge = gauge) }
-            if (state.value.access == RootAccess.READY && !RootShell.isReady()) {
-                connectRoot()
+            mutableState.update {
+                it.copy(
+                    motion = animationsEnabled,
+                    shizukuInstalled = installed,
+                    gauge = gauge,
+                )
             }
         }
     }
 
     fun refresh() {
-        if (state.value.access != RootAccess.READY || !RootShell.isReady()) {
-            connectRoot()
+        shizuku.evaluateAccess()
+        if (shizuku.shell == null) {
+            viewModelScope.launch {
+                val gauge = withContext(Dispatchers.IO) { readGauge() }
+                mutableState.update { it.copy(gauge = gauge, error = null) }
+            }
             return
         }
         loadSnapshot()
     }
 
+    fun requestPermission() {
+        shizuku.requestPermission()
+    }
+
     fun reclaimBackgroundMemory(packageNames: Set<String>) {
-        reclaim(packageNames, UiGroup::canReclaim, RootShell::killBackgroundProcesses)
+        reclaim(packageNames, UiGroup::canReclaim, IShellService::killBackgroundProcesses)
     }
 
     fun forceStop(packageNames: Set<String>) {
-        reclaim(packageNames, UiGroup::canForceStop, RootShell::forceStop)
+        reclaim(packageNames, UiGroup::canForceStop, IShellService::forceStop)
     }
 
-    private fun connectRoot() {
-        if (connectJob?.isActive == true) return
-        mutableState.update { it.copy(access = RootAccess.CHECKING, error = null) }
-        connectJob = viewModelScope.launch {
-            val access = withContext(Dispatchers.IO) {
-                val gauge = readGauge()
-                mutableState.update { it.copy(gauge = gauge) }
-                RootShell.connect()
-            }
-            mutableState.update { it.copy(access = access) }
-            if (access == RootAccess.READY) loadSnapshot()
-        }
-    }
-
-    private fun reclaim(packageNames: Set<String>, eligible: (UiGroup) -> Boolean, stop: (String) -> Unit) {
-        if (!RootShell.isReady()) {
-            connectRoot()
-            return
-        }
+    private fun reclaim(
+        packageNames: Set<String>,
+        eligible: (UiGroup) -> Boolean,
+        stop: IShellService.(String) -> Unit,
+    ) {
+        val shell = shizuku.shell ?: return
         val snapshot = state.value.snapshot ?: return
         val pending = PendingReclaim.of(snapshot, packageNames, eligible) ?: return
         reclaimJob?.cancel()
         reclaimJob = viewModelScope.launch {
             reportingFailures {
                 withContext(Dispatchers.IO) {
-                    for (pkg in pending.packageNames) {
-                        stop(pkg)
+                    val limiter = Semaphore(MAX_CONCURRENT_STOPS)
+                    coroutineScope {
+                        pending.packageNames.map { pkg ->
+                            async {
+                                limiter.withPermit { shell.stop(pkg) }
+                            }
+                        }.awaitAll()
                     }
                 }
                 delay(RECLAIM_SETTLE_MILLIS)
@@ -123,11 +134,28 @@ class MemhogsViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    override fun onAccessChanged(access: ShizukuAccess) {
+        mutableState.update { it.copy(access = access) }
+    }
+
+    override fun onShellConnected() {
+        loadSnapshot()
+    }
+
+    override fun onShellFailed(error: Throwable) {
+        showFailure(error)
+    }
+
+    override fun onShellTimedOut() {
+        mutableState.update { it.copy(error = LoadError.ShellDidNotStart) }
+    }
+
+    override fun onCleared() {
+        shizuku.stop()
+    }
+
     private fun loadSnapshot(pending: PendingReclaim? = null, forceRestart: Boolean = false) {
-        if (!RootShell.isReady()) {
-            connectRoot()
-            return
-        }
+        val shell = shizuku.shell ?: return
         if (forceRestart) {
             snapshotJob?.cancel()
         } else if (snapshotJob?.isActive == true) {
@@ -136,21 +164,25 @@ class MemhogsViewModel(application: Application) : AndroidViewModel(application)
         mutableState.update { it.copy(refreshing = true, error = null) }
         snapshotJob = viewModelScope.launch {
             try {
-                reportingFailures { measure(pending) }
+                reportingFailures { measure(shell, pending) }
             } finally {
                 mutableState.update { it.copy(refreshing = false) }
             }
         }
     }
 
-    private suspend fun measure(pending: PendingReclaim?) {
+    private suspend fun measure(shell: IShellService, pending: PendingReclaim?) {
         val (meminfo, activityProcesses, gauge) = withContext(Dispatchers.IO) {
             coroutineScope {
+                val meminfoDeferred = async { shell.meminfo() }
+                val processesDeferred = async { shell.activityProcesses() }
                 val gaugeDeferred = async { readGauge() }
                 if (installedApps.isEmpty()) refreshInstalledApps()
-                val rawMeminfo = RootShell.meminfo()
-                val rawProcesses = RootShell.activityProcesses()
-                Triple(rawMeminfo, rawProcesses, gaugeDeferred.await())
+                Triple(
+                    meminfoDeferred.await(),
+                    processesDeferred.await(),
+                    gaugeDeferred.await(),
+                )
             }
         }
 

@@ -1,47 +1,46 @@
 # Architecture
 
-memhogs reads `dumpsys meminfo` through a persistent root shell
-(`topjohnwu/libsu`), rolls processes up into the apps that own them, and
-renders the result in Compose. There is one Gradle module (`app`) and one
-screen.
+memhogs reads `dumpsys meminfo` through a Shizuku shell, rolls processes up
+into the apps that own them, and renders the result in Compose. There is one
+Gradle module (`app`) and one screen.
 
 ## Data flow
 
 ```
-Root shell (topjohnwu/libsu main shell)
-  ├─ RootShell.meminfo()            shell/   runs `dumpsys meminfo`, compacted
-  └─ RootShell.activityProcesses()  shell/   runs `dumpsys activity lru`
-       │  raw text
+Shizuku server (shell UID)
+  ├─ ShellService.meminfo()            shizuku/   Binder dump("meminfo"), compacted (fallback: `dumpsys meminfo`)
+  └─ ShellService.activityProcesses()  shizuku/   Binder dump("activity", "lru") (fallback: `dumpsys activity lru`)
+       │  raw text over binder
        ▼
-MeminfoParser.parse()               mem/     text → Snapshot of ProcessSample (Kibibytes)
-ActivityLruParser                   mem/     text → isolated pid → host app uid
-groupByOwner()                      mem/     ProcessSample → AppGroup
+MeminfoParser.parse()                   mem/       text → Snapshot of ProcessSample (Kibibytes)
+ActivityLruParser                       mem/       text → isolated pid → host app uid
+groupByOwner()                          mem/       ProcessSample → AppGroup
        │
        ▼
-toUiSnapshot()                      ui/      AppGroup → display-ready UiSnapshot
-MemhogsViewModel                    root     owns MemhogsUiState (StateFlow)
+toUiSnapshot()                          ui/        AppGroup → display-ready UiSnapshot
+MemhogsViewModel                        root       owns MemhogsUiState (StateFlow)
        │
        ▼
-MemhogsApp and its composables      ui/      stateless; render state, emit events
+MemhogsApp and its composables          ui/        stateless; render state, emit events
 ```
 
 Reclaim runs the other way: `MemhogsViewModel.reclaimBackgroundMemory()` →
-`RootShell.killBackgroundProcesses()` → `cmd activity kill <pkg>`, once for
-each selected package. The ViewModel then measures again and turns the
-before/after difference, summed across the packages, into a `ReclaimResult`
-through `PendingReclaim`.
+`ShellService.killBackgroundProcesses()` → `IActivityManager.killBackgroundProcesses` (fallback: `cmd activity kill`),
+once for each selected package. The ViewModel then measures again and turns
+the before/after difference, summed across the packages, into a
+`ReclaimResult` through `PendingReclaim`.
 
 ## Packages
 
 | Package | Owns | May depend on |
 |---|---|---|
 | `mem/` | Parsing `dumpsys` output, grouping processes by owner package, `Kibibytes`/`Bytes` value classes | Kotlin stdlib only |
-| `shell/` | The privileged `RootShell` wrapper (`libsu`), `RootAccess` enum, package-name validation | Android, `libsu` |
-| `ui/` | UI state types, mapping to them, formatting, composables, palette | `mem/`, `RootAccess` enum, Compose |
-| root | `MainActivity`, `MemhogsViewModel` (orchestration) | everything |
+| `shizuku/` | The privileged `ShellService`, binding it (`ShizukuConnection`), package-name validation | Android, Shizuku |
+| `ui/` | UI state types, mapping to them, formatting, composables, palette | `mem/`, `ShizukuAccess` enum, Compose |
+| root | `MainActivity` (intents, system settings), `MemhogsViewModel` (orchestration) | everything |
 
-Dependencies point inward. `ui/` takes only the `RootAccess` enum from
-`shell/` and calls no Android services. `mem/` imports nothing Android. That is what lets `mem/` and the mapping
+Dependencies point inward. `ui/` takes only the `ShizukuAccess` enum from
+`shizuku/` and calls no Android services. `mem/` imports nothing Android. That is what lets `mem/` and the mapping
 in `ui/` run as plain JVM unit tests.
 
 ## Decisions
@@ -64,32 +63,39 @@ its renderer as an isolated process named after the WebView package. Only
 on behalf of app uid 10364). The ViewModel turns that uid into a package,
 and `groupByOwner` uses it before looking at the name.
 
-**Root shell (`topjohnwu/libsu`).** Normal apps cannot read other apps'
-memory. `RootShell` uses `libsu`'s persistent main `su` shell so commands run
-without respawning `su` on every refresh. Every command that accepts a package
-name validates it through `PackageName.parse()` before building the command.
-`meminfo()` strips unused OOM and category sections right after reading stdout.
+**Shizuku user service.** Normal apps cannot read other apps' memory.
+Shizuku runs `ShellService` in its own process with the shell UID. That
+service is the only code that runs with elevated privilege. It exposes
+typed operations and never accepts a raw command. Where Android's binder
+services are reachable, it calls `IBinder.dump` and `IActivityManager`
+directly without spawning subprocesses, falling back to `dumpsys` and
+`cmd activity` if reflection is blocked. `meminfo()` strips unused OOM
+and category sections before returning over Binder so large dumps stay
+well below Binder's transaction buffer limit. AIDL transaction codes
+are append-only. Code 2 (the old `run(command)`) is retired and must not be
+reused.
 
-**Reclaim is `cmd activity kill`.** It kills background processes only, which
-is what the system does under memory pressure. It never touches foreground
-apps or running services. The app never offers it for system daemons or for
-itself.
+**Reclaim is `am kill` / `cmd activity kill`.** It kills background processes
+only, which is what the system does under memory pressure. It never touches
+foreground apps or running services. The app never offers it for system
+daemons or for itself.
 
-**Force stop is separate and confirmed.** `cmd activity force-stop` also closes
-open apps and turns off their alarms, jobs, and notifications until the user
+**Force stop is separate and confirmed.** Force-stopping also closes open
+apps and turns off their alarms, jobs, and notifications until the user
 opens them again. It sits behind a dialog that says so and names the app,
 or the count when several are selected. It is never offered for persistent
 apps such as System UI, which the system would only restart, and a
 selection skips them.
 
 **State lives in the ViewModel.** `MemhogsViewModel` holds a single
-`MemhogsUiState`, so state survives rotation. Errors and reclaim outcomes are
-typed (`LoadError`, `ReclaimResult`). The UI picks the wording from
-`strings.xml`.
+`MemhogsUiState` and the Shizuku binding, so both survive rotation. Errors
+and reclaim outcomes are typed (`LoadError`, `ReclaimResult`). The UI picks
+the wording from `strings.xml`.
 
 **Permissions.** The app needs `QUERY_ALL_PACKAGES` to turn every package
 name into an app label, and lint's warning about it is suppressed on
 purpose. A Play Store submission will need a policy declaration for it.
+Shizuku delivers its binder through `ShizukuProvider` in the manifest.
 There is no `INTERNET` permission, so memory data never leaves the device.
 
 ## Release and distribution

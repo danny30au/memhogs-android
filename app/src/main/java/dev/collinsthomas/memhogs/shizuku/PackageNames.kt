@@ -1,4 +1,4 @@
-package dev.collinsthomas.memhogs.shell
+package dev.collinsthomas.memhogs.shizuku
 
 private const val MAX_PACKAGE_NAME_LENGTH = 255
 
