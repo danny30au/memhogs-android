@@ -102,11 +102,7 @@ class MemhogsViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private fun reclaim(
-        packageNames: Set<String>,
-        eligible: (UiGroup) -> Boolean,
-        stop: (String) -> Unit,
-    ) {
+    private fun reclaim(packageNames: Set<String>, eligible: (UiGroup) -> Boolean, stop: (String) -> Unit) {
         if (!RootShell.isReady()) {
             connectRoot()
             return
