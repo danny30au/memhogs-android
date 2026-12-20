@@ -16,8 +16,8 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Future
-import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
@@ -25,7 +25,7 @@ import kotlin.system.exitProcess
 
 private const val TAG = "ShellService"
 private const val COMMAND_TIMEOUT_SECONDS = 60L
-private const val MAX_IO_THREADS = 4
+private const val MAX_IO_THREADS = 16
 private const val IDLE_THREAD_KEEP_ALIVE_SECONDS = 30L
 private const val READ_BUFFER_BYTES = 16_384
 private const val DUMP_INITIAL_BYTES = 65_536
@@ -33,6 +33,7 @@ private const val USER_ALL = -1
 private const val USER_CURRENT = -2
 private const val PROCESS_SECTION_HEADER = "Total PSS by process:"
 private const val ANY_SECTION_HEADER_PREFIX = "Total PSS by"
+private const val LRU_HEADER_TOKEN = "LRU"
 private const val TOTAL_RAM_LABEL = "Total RAM:"
 private const val FREE_RAM_LABEL = "Free RAM:"
 private const val USED_RAM_LABEL = "Used RAM:"
@@ -44,7 +45,7 @@ class ShellService : IShellService.Stub() {
         MAX_IO_THREADS,
         IDLE_THREAD_KEEP_ALIVE_SECONDS,
         TimeUnit.SECONDS,
-        LinkedBlockingQueue(),
+        SynchronousQueue(),
     ) { runnable ->
         Thread(runnable, "shell-io").apply { isDaemon = true }
     }
@@ -95,12 +96,13 @@ class ShellService : IShellService.Stub() {
     }
 
     override fun meminfo(): String {
-        val raw = dumpService("meminfo")
+        val raw = dumpService("meminfo")?.takeIf { it.contains(PROCESS_SECTION_HEADER) }
             ?: execute("dumpsys", "meminfo", initialBufferBytes = DUMP_INITIAL_BYTES)
         return compactMeminfo(raw)
     }
 
     override fun activityProcesses(): String = dumpService("activity", "lru")
+        ?.takeIf { it.contains(LRU_HEADER_TOKEN, ignoreCase = true) }
         ?: execute("dumpsys", "activity", "lru", initialBufferBytes = DUMP_INITIAL_BYTES)
 
     override fun killBackgroundProcesses(packageName: String) {
