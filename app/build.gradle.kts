@@ -1,4 +1,5 @@
 import java.util.Properties
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     id("com.android.application")
@@ -17,19 +18,18 @@ val releaseSigning = Properties().apply {
 android {
     namespace = "dev.collinsthomas.memhogs"
     compileSdk = 37
-    buildToolsVersion = "37.0.0"
 
     defaultConfig {
         applicationId = "dev.collinsthomas.memhogs"
-        minSdk = 37
+        minSdk = 26
         targetSdk = 37
         versionCode = 3
         versionName = "0.3.0"
     }
 
     androidResources {
-        // Drops unused library translations from resources.arsc (add more if localized)
-        localeFilters += "en"
+        // Drops unused library translations from resources.arsc
+        localeFilters += listOf("en", "pt-rBR")
     }
 
     buildFeatures {
@@ -91,11 +91,7 @@ android {
 
 kotlin {
     compilerOptions {
-        freeCompilerArgs.addAll(
-            "-Xno-param-assertions",
-            "-Xno-call-assertions",
-            "-Xno-receiver-assertions",
-        )
+        jvmTarget.set(JvmTarget.JVM_24)
     }
 }
 

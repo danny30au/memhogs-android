@@ -1,11 +1,8 @@
 package dev.collinsthomas.memhogs.ui
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.slideInVertically
@@ -17,25 +14,26 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 
+private const val CURSOR_BLINK_MILLIS = 520L
+private val ButtonShape = RoundedCornerShape(6.dp)
+
+@Immutable
 data class TermLine(val text: String, val color: Color, val pauseAfter: Long = 140L)
 
 val BlankLine = TermLine("", Palette.Dim, 0)
@@ -58,18 +56,21 @@ fun TypedTerminal(
     var typedCharCount by remember(lines) { mutableIntStateOf(0) }
     val done = typedLineCount >= lines.size
 
-    if (motion) {
-        LaunchedEffect(lines) {
-            for ((lineIndex, line) in lines.withIndex()) {
-                if (lineIndex < typedLineCount) continue
-                while (typedCharCount < line.text.length) {
-                    delay(11)
-                    typedCharCount++
-                }
-                delay(line.pauseAfter)
-                typedLineCount++
-                typedCharCount = 0
+    LaunchedEffect(lines, motion) {
+        if (!motion) {
+            typedLineCount = lines.size
+            typedCharCount = 0
+            return@LaunchedEffect
+        }
+        for ((lineIndex, line) in lines.withIndex()) {
+            if (lineIndex < typedLineCount) continue
+            while (typedCharCount < line.text.length) {
+                delay(11)
+                typedCharCount++
             }
+            delay(line.pauseAfter)
+            typedLineCount++
+            typedCharCount = 0
         }
     }
 
@@ -80,42 +81,33 @@ fun TypedTerminal(
                 lineIndex == typedLineCount -> TermText(line.text.take(typedCharCount), line.color, cursor = true)
             }
         }
-        if (done) {
-            AnimatedVisibility(
-                visible = true,
-                enter = fadeIn(tween(300)) + slideInVertically(tween(300)) { it / 3 },
-            ) {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) { onceTyped() }
-            }
+        AnimatedVisibility(
+            visible = done,
+            enter = if (motion) fadeIn(tween(300)) + slideInVertically(tween(300)) { it / 3 } else EnterTransition.None,
+            exit = ExitTransition.None,
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) { onceTyped() }
         }
     }
 }
 
 @Composable
 private fun TermText(text: String, color: Color, cursor: Boolean = false) {
-    val cursorAlpha = if (cursor) blinkingAlpha() else 0f
+    var cursorVisible by remember(cursor) { mutableStateOf(true) }
+    LaunchedEffect(cursor) {
+        if (!cursor) return@LaunchedEffect
+        while (true) {
+            delay(CURSOR_BLINK_MILLIS)
+            cursorVisible = !cursorVisible
+        }
+    }
     Text(
-        text = buildAnnotatedString {
-            append(text)
-            if (cursor) withStyle(SpanStyle(color = color.copy(alpha = cursorAlpha))) { append("█") }
-        },
+        text = if (cursor && cursorVisible) "$text█" else text,
         fontFamily = Mono,
         fontSize = 14.sp,
         lineHeight = 21.sp,
         color = color,
     )
-}
-
-@Composable
-private fun blinkingAlpha(): Float {
-    val transition = rememberInfiniteTransition(label = "cursor")
-    val alpha by transition.animateFloat(
-        initialValue = 1f,
-        targetValue = 0f,
-        animationSpec = infiniteRepeatable(tween(520, easing = LinearEasing), RepeatMode.Reverse),
-        label = "blink",
-    )
-    return alpha
 }
 
 @Composable
@@ -131,8 +123,8 @@ fun TermButtonRow(modifier: Modifier = Modifier, buttons: @Composable () -> Unit
 fun TermButton(label: String, accent: Color = Palette.Amber, onClick: () -> Unit) {
     Box(
         Modifier
-            .border(1.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
-            .background(accent.copy(alpha = 0.08f), RoundedCornerShape(6.dp))
+            .border(1.dp, accent.copy(alpha = 0.45f), ButtonShape)
+            .background(accent.copy(alpha = 0.08f), ButtonShape)
             .clickable(onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 10.dp),
     ) {

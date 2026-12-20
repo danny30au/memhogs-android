@@ -1,174 +1,141 @@
 package dev.collinsthomas.memhogs.mem
 
-private const val PROCESS_SECTION_HEADER = "Total PSS by process:"
-private const val PID_MARKER = " (pid "
-private const val TOTAL_RAM_MARKER = "Total RAM:"
-private const val FREE_RAM_MARKER = "Free RAM:"
-private const val USED_RAM_MARKER = "Used RAM:"
-private const val INITIAL_PROCESS_CAPACITY = 128
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
 
-private val SAMPLE_PSS_DESC = Comparator<MeminfoParser.ProcessSample> { a, b ->
-    b.pssKb.compareTo(a.pssKb)
-}
+class MeminfoParserTest {
 
-object MeminfoParser {
+    @Test
+    fun emptyInputReturnsEmptySnapshot() {
+        val snapshot = MeminfoParser.parse("")
+        assertEquals(Kibibytes.ZERO, snapshot.totalRam)
+        assertEquals(Kibibytes.ZERO, snapshot.freeRam)
+        assertEquals(Kibibytes.ZERO, snapshot.usedRam)
+        assertTrue(snapshot.processes.isEmpty())
+    }
 
-    data class ProcessSample(
-        val name: String,
-        val pid: Int,
-        val pssKb: Long,
-    )
+    @Test
+    fun parsesAndroid15MeminfoFixtureWithKUnit() {
+        val android15Fixture = """
+            Applications Memory Usage (in Kilobytes):
+            Uptime: 14239011 Realtime: 28901234
 
-    data class Snapshot(
-        val processes: List<ProcessSample>,
-        val totalRamKb: Long,
-        val freeRamKb: Long,
-        val usedRamKb: Long,
-    )
+            Total PSS by process:
+                412,345K: com.android.chrome (pid 1842 / activities)
+                215,100K: system (pid 1012)
+                 98,420K: com.android.chrome:sandboxed_process0:org.chromium.content.Sandboxed0:0 (pid 4901)
+                 12,340K: surfaceflinger (pid 742)
 
-    private val EMPTY = Snapshot(
-        processes = emptyList(),
-        totalRamKb = 0L,
-        freeRamKb = 0L,
-        usedRamKb = 0L,
-    )
+            Total PSS by OOM adjustment:
+                215,100K: Native
+                     12,340K: surfaceflinger (pid 742)
 
-    fun parse(output: String): Snapshot {
-        val len = output.length
-        if (len == 0) return EMPTY
+            Total PSS by category:
+                300,000K: Native
 
-        var pos = 0
-        var processes: ArrayList<ProcessSample>? = null
+            Total RAM: 11,842,560K (status normal)
+             Free RAM:  4,120,000K (  812,000K cached pss + 2,500,000K cached kernel +   808,000K free)
+             Used RAM:  7,102,400K (6,200,000K used pss +   902,400K kernel)
+             Lost RAM:    620,160K
+        """.trimIndent()
 
-        val sectionIdx = output.indexOf(PROCESS_SECTION_HEADER)
-        if (sectionIdx >= 0) {
-            val afterHeader = output.indexOf('\n', sectionIdx + PROCESS_SECTION_HEADER.length)
-            if (afterHeader >= 0) {
-                pos = afterHeader + 1
-                val list = ArrayList<ProcessSample>(INITIAL_PROCESS_CAPACITY)
-                var prevPss = Long.MAX_VALUE
-                var isSorted = true
+        val snapshot = MeminfoParser.parse(android15Fixture)
 
-                while (pos < len) {
-                    val nl = output.indexOf('\n', pos)
-                    val lineEnd = if (nl < 0) len else nl
-                    val contentEnd = if (lineEnd > pos && output[lineEnd - 1] == '\r') lineEnd - 1 else lineEnd
-
-                    var i = pos
-                    while (i < contentEnd && output[i] == ' ') i++
-
-                    // Blank line or non-indented header terminates the process section
-                    if (i == contentEnd) {
-                        pos = if (nl < 0) len else nl + 1
-                        break
-                    }
-                    if (i == pos) break
-
-                    // Parse PSS value (e.g. "354,123K:" or "354,123kB:")
-                    var pssKb = 0L
-                    var hasDigit = false
-                    while (i < contentEnd) {
-                        val c = output[i]
-                        if (c in '0'..'9') {
-                            pssKb = pssKb * 10L + (c - '0')
-                            hasDigit = true
-                            i++
-                        } else if (c == ',') {
-                            i++
-                        } else {
-                            break
-                        }
-                    }
-
-                    if (hasDigit) {
-                        if (i < contentEnd && (output[i] == 'K' || output[i] == 'k')) {
-                            i++
-                            if (i < contentEnd && (output[i] == 'B' || output[i] == 'b')) i++
-                        }
-                        if (i < contentEnd && output[i] == ':') {
-                            i++
-                            while (i < contentEnd && output[i] == ' ') i++
-                            val nameStart = i
-                            val pidMarkerIdx = output.indexOf(PID_MARKER, nameStart)
-                            if (pidMarkerIdx in (nameStart + 1) until contentEnd) {
-                                var p = pidMarkerIdx + PID_MARKER.length
-                                val pidStart = p
-                                var pid = 0
-                                while (p < contentEnd && output[p] in '0'..'9') {
-                                    pid = pid * 10 + (output[p] - '0')
-                                    p++
-                                }
-                                if (p > pidStart && (p == contentEnd || output[p] == ')' || output[p] == ' ')) {
-                                    list.add(
-                                        ProcessSample(
-                                            name = output.substring(nameStart, pidMarkerIdx),
-                                            pid = pid,
-                                            pssKb = pssKb,
-                                        ),
-                                    )
-                                    if (pssKb > prevPss) isSorted = false
-                                    prevPss = pssKb
-                                }
-                            }
-                        }
-                    }
-
-                    pos = if (nl < 0) len else nl + 1
-                }
-
-                if (!isSorted) list.sortWith(SAMPLE_PSS_DESC)
-                processes = list
-            }
-        }
-
-        // Jump directly over OOM adjustment and category sections to RAM totals
-        var totalRamKb = 0L
-        var freeRamKb = 0L
-        var usedRamKb = 0L
-
-        val totalIdx = output.indexOf(TOTAL_RAM_MARKER, pos)
-        if (totalIdx >= 0) {
-            totalRamKb = parseKbAfter(output, totalIdx + TOTAL_RAM_MARKER.length)
-            val freeIdx = output.indexOf(FREE_RAM_MARKER, totalIdx + TOTAL_RAM_MARKER.length)
-            if (freeIdx >= 0) {
-                freeRamKb = parseKbAfter(output, freeIdx + FREE_RAM_MARKER.length)
-            }
-            val usedSearchStart = if (freeIdx >= 0) freeIdx + FREE_RAM_MARKER.length else totalIdx + TOTAL_RAM_MARKER.length
-            val usedIdx = output.indexOf(USED_RAM_MARKER, usedSearchStart)
-            if (usedIdx >= 0) {
-                usedRamKb = parseKbAfter(output, usedIdx + USED_RAM_MARKER.length)
-            }
-        }
-
-        val finalProcesses = processes ?: emptyList()
-        if (finalProcesses.isEmpty() && totalRamKb == 0L && freeRamKb == 0L && usedRamKb == 0L) {
-            return EMPTY
-        }
-
-        return Snapshot(
-            processes = finalProcesses,
-            totalRamKb = totalRamKb,
-            freeRamKb = freeRamKb,
-            usedRamKb = usedRamKb,
+        assertEquals(Kibibytes(11_842_560L), snapshot.totalRam)
+        assertEquals(Kibibytes(4_120_000L), snapshot.freeRam)
+        assertEquals(Kibibytes(7_102_400L), snapshot.usedRam)
+        assertEquals(4, snapshot.processes.size)
+        assertEquals(
+            MeminfoParser.ProcessSample("com.android.chrome", 1842, Kibibytes(412_345L)),
+            snapshot.processes[0],
+        )
+        assertEquals(
+            MeminfoParser.ProcessSample("system", 1012, Kibibytes(215_100L)),
+            snapshot.processes[1],
+        )
+        assertEquals(
+            MeminfoParser.ProcessSample(
+                "com.android.chrome:sandboxed_process0:org.chromium.content.Sandboxed0:0",
+                4901,
+                Kibibytes(98_420L),
+            ),
+            snapshot.processes[2],
+        )
+        assertEquals(
+            MeminfoParser.ProcessSample("surfaceflinger", 742, Kibibytes(12_340L)),
+            snapshot.processes[3],
         )
     }
 
-    private fun parseKbAfter(output: String, start: Int): Long {
-        val len = output.length
-        var i = start
-        while (i < len && output[i] == ' ') i++
-        var value = 0L
-        while (i < len) {
-            val c = output[i]
-            if (c in '0'..'9') {
-                value = value * 10L + (c - '0')
-                i++
-            } else if (c == ',') {
-                i++
-            } else {
-                break
-            }
-        }
-        return value
+    @Test
+    fun parsesAndroid8LegacyKbUnitFormat() {
+        val android8Fixture = """
+            Total PSS by process:
+                180,224 kB: com.android.systemui (pid 2210)
+                 45,000 kB: com.example.app (pid 3311 / activities)
+
+            Total RAM: 3,840,000 kB (status normal)
+             Free RAM: 1,200,000 kB
+             Used RAM: 2,400,000 kB
+        """.trimIndent()
+
+        val snapshot = MeminfoParser.parse(android8Fixture)
+
+        assertEquals(Kibibytes(3_840_000L), snapshot.totalRam)
+        assertEquals(Kibibytes(1_200_000L), snapshot.freeRam)
+        assertEquals(Kibibytes(2_400_000L), snapshot.usedRam)
+        assertEquals(
+            listOf(
+                MeminfoParser.ProcessSample("com.android.systemui", 2210, Kibibytes(180_224L)),
+                MeminfoParser.ProcessSample("com.example.app", 3311, Kibibytes(45_000L)),
+            ),
+            snapshot.processes,
+        )
+    }
+
+    @Test
+    fun sortsUnsortedProcessesDescendingByPss() {
+        val fixture = """
+            Total PSS by process:
+                 10,000K: com.example.small (pid 10)
+                120,000K: com.example.large (pid 20)
+                 50,000K: com.example.mid (pid 30)
+            Total PSS by OOM adjustment:
+                 99,999K: ignored.section (pid 99)
+            Total RAM: 4,000,000K
+             Free RAM: 1,000,000K
+             Used RAM: 3,000,000K
+        """.trimIndent()
+
+        val snapshot = MeminfoParser.parse(fixture)
+
+        assertEquals(
+            listOf("com.example.large", "com.example.mid", "com.example.small"),
+            snapshot.processes.map { it.name },
+        )
+    }
+
+    @Test
+    fun ignoresMalformedAndOverflowLines() {
+        val fixture = """
+            Total PSS by process:
+                 50,000K: com.example.valid (pid 42)
+                 50,000K: com.example.badpid (pid 42foo)
+                 50,000K: com.example.hugepid (pid 999999999999999)
+            99999999999999999999999K: com.example.hugepss (pid 43)
+                 50,000K: com.example.extra (pid 44) trailing
+                 50,000M: com.example.wrongunit (pid 45)
+
+            Total RAM: 1,000,000K
+        """.trimIndent()
+
+        val snapshot = MeminfoParser.parse(fixture)
+
+        assertEquals(
+            listOf(MeminfoParser.ProcessSample("com.example.valid", 42, Kibibytes(50_000L))),
+            snapshot.processes,
+        )
+        assertEquals(Kibibytes(1_000_000L), snapshot.totalRam)
     }
 }

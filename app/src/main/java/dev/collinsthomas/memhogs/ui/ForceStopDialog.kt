@@ -14,10 +14,12 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import dev.collinsthomas.memhogs.R
 
+private val DialogShape = RoundedCornerShape(10.dp)
+
 @Composable
 internal fun ForceStopDialog(labels: List<String>, onConfirm: () -> Unit, onDismiss: () -> Unit) {
     Dialog(onDismissRequest = onDismiss) {
-        Surface(color = Palette.Surface, shape = RoundedCornerShape(10.dp)) {
+        Surface(color = Palette.Surface, shape = DialogShape) {
             Column(Modifier.fillMaxWidth().padding(20.dp)) {
                 Text(
                     stringResource(R.string.force_stop_title, appsSubject(labels)),

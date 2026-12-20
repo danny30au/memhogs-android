@@ -7,6 +7,7 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -18,7 +19,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.State
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -34,18 +35,19 @@ private const val MOUTH_MID_BITE_DEGREES = 44f
 
 @Composable
 fun Pac(size: Dp, chomping: Boolean, modifier: Modifier = Modifier) {
-    val mouth: Float = if (chomping) {
+    val mouthState: State<Float>? = if (chomping) {
         val transition = rememberInfiniteTransition(label = "pac")
         transition.animateFloat(
             initialValue = MOUTH_NEARLY_CLOSED_DEGREES,
             targetValue = MOUTH_WIDE_OPEN_DEGREES,
             animationSpec = infiniteRepeatable(tween(180, easing = LinearEasing), RepeatMode.Reverse),
             label = "mouth",
-        ).value
+        )
     } else {
-        MOUTH_MID_BITE_DEGREES
+        null
     }
     Canvas(modifier.size(size)) {
+        val mouth = mouthState?.value ?: MOUTH_MID_BITE_DEGREES
         drawArc(
             color = Palette.Amber,
             startAngle = mouth / 2f,
@@ -57,16 +59,16 @@ fun Pac(size: Dp, chomping: Boolean, modifier: Modifier = Modifier) {
 
 @Composable
 fun MemoryBits(active: Boolean, motion: Boolean, modifier: Modifier = Modifier) {
-    val shift: Float = if (active && motion) {
+    val shiftState: State<Float>? = if (active && motion) {
         val transition = rememberInfiniteTransition(label = "bits")
         transition.animateFloat(
             initialValue = 0f,
             targetValue = 1f,
             animationSpec = infiniteRepeatable(tween(420, easing = LinearEasing)),
             label = "shift",
-        ).value
+        )
     } else {
-        0f
+        null
     }
     val step = 9.dp
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
@@ -74,11 +76,12 @@ fun MemoryBits(active: Boolean, motion: Boolean, modifier: Modifier = Modifier) 
             Box(
                 Modifier
                     .graphicsLayer {
+                        val shift = shiftState?.value ?: 0f
                         translationX = -shift * step.toPx()
                         alpha = if (bit == 0) 1f - shift else 1f
                     }
                     .size(5.dp)
-                    .background(Palette.Cyan.copy(alpha = if (bit == 2) 0.6f else 1f)),
+                    .background(if (bit == 2) Palette.CyanMuted else Palette.Cyan),
             )
             if (bit < 2) Spacer(Modifier.width(step - 5.dp))
         }
@@ -95,19 +98,27 @@ fun EatingLoader(motion: Boolean, modifier: Modifier = Modifier) {
 }
 
 @Composable
-fun RamGauge(usedFraction: Float, modifier: Modifier = Modifier, hotAt: Float = HOT_DEVICE_USED_FRACTION) {
-    val fill by animateFloatAsState(
+fun RamGauge(
+    usedFraction: Float,
+    modifier: Modifier = Modifier,
+    motion: Boolean = true,
+    hotAt: Float = HOT_DEVICE_USED_FRACTION,
+) {
+    val fillState = animateFloatAsState(
         targetValue = usedFraction.coerceIn(0f, 1f),
-        animationSpec = tween(900, easing = FastOutSlowInEasing),
+        animationSpec = if (motion) tween(900, easing = FastOutSlowInEasing) else snap(),
         label = "fill",
     )
     val hot = usedFraction >= hotAt
     Canvas(modifier.fillMaxWidth().height(14.dp)) {
         val gap = 3.dp.toPx()
         val cellWidth = 7.dp.toPx()
-        val cellCount = ((size.width + gap) / (cellWidth + gap)).toInt().coerceAtLeast(1)
-        val filledCells = fill * cellCount
+        val stride = cellWidth + gap
+        val cellCount = ((size.width + gap) / stride).toInt().coerceAtLeast(1)
+        val filledCells = fillState.value * cellCount
         val fillColor = if (hot) Palette.Red else Palette.Amber
+        val cellSize = Size(cellWidth, size.height)
+        val radius = CornerRadius(2.dp.toPx())
         for (cell in 0 until cellCount) {
             val color = when {
                 cell + 1 <= filledCells -> fillColor
@@ -116,9 +127,9 @@ fun RamGauge(usedFraction: Float, modifier: Modifier = Modifier, hotAt: Float = 
             }
             drawRoundRect(
                 color = color,
-                topLeft = Offset(cell * (cellWidth + gap), 0f),
-                size = Size(cellWidth, size.height),
-                cornerRadius = CornerRadius(2.dp.toPx()),
+                topLeft = Offset(cell * stride, 0f),
+                size = cellSize,
+                cornerRadius = radius,
             )
         }
     }

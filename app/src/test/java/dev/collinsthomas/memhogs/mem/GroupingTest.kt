@@ -1,163 +1,105 @@
 package dev.collinsthomas.memhogs.mem
 
-private val SAMPLE_PSS_DESC = Comparator<MeminfoParser.ProcessSample> { a, b ->
-    b.pssKb.compareTo(a.pssKb)
-}
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
 
-private val GROUP_PSS_DESC = Comparator<ProcessGroup> { a, b ->
-    b.pssKb.compareTo(a.pssKb)
-}
+class GroupingTest {
 
-data class ProcessGroup(
-    val owner: String,
-    val label: String,
-    val isApp: Boolean,
-    val pssKb: Long,
-    val members: List<MeminfoParser.ProcessSample>,
-)
-
-fun groupByOwner(
-    processes: List<MeminfoParser.ProcessSample>,
-    hostPackageOfPid: Map<Int, String> = emptyMap(),
-    appLabelOf: (String) -> String?,
-): List<ProcessGroup> {
-    if (processes.isEmpty()) return emptyList()
-
-    val groups = HashMap<String, MutableGroup>(processes.size)
-    val missCache = HashSet<String>()
-
-    processLoop@ for (sample in processes) {
-        val hostPkg = hostPackageOfPid[sample.pid]
-        if (hostPkg != null) {
-            val existingHost = groups[hostPkg]
-            if (existingHost != null && existingHost.isApp) {
-                existingHost.add(sample)
-                continue@processLoop
-            }
-            if (hostPkg !in missCache) {
-                val hostLabel = appLabelOf(hostPkg)
-                if (hostLabel != null) {
-                    addToGroup(groups, hostPkg, hostLabel, isApp = true, sample)
-                    continue@processLoop
-                }
-                missCache.add(hostPkg)
-            }
-        }
-
-        val rawName = sample.name
-        val colon = rawName.indexOf(':')
-        val base = if (colon > 0) rawName.substring(0, colon) else rawName
-        val firstDot = base.indexOf('.')
-
-        if (firstDot > 0) {
-            val existingBase = groups[base]
-            if (existingBase != null && existingBase.isApp) {
-                existingBase.add(sample)
-                continue@processLoop
-            }
-            if (base !in missCache) {
-                val label = appLabelOf(base)
-                if (label != null) {
-                    addToGroup(groups, base, label, isApp = true, sample)
-                    continue@processLoop
-                }
-                missCache.add(base)
-            }
-
-            // Walk dot-separated prefixes backwards, stopping before single-segment names (e.g. "android")
-            var dot = base.lastIndexOf('.')
-            while (dot > firstDot) {
-                val prefix = base.substring(0, dot)
-                val existingPrefix = groups[prefix]
-                if (existingPrefix != null && existingPrefix.isApp) {
-                    existingPrefix.add(sample)
-                    continue@processLoop
-                }
-                if (prefix !in missCache) {
-                    val label = appLabelOf(prefix)
-                    if (label != null) {
-                        addToGroup(groups, prefix, label, isApp = true, sample)
-                        continue@processLoop
-                    }
-                    missCache.add(prefix)
-                }
-                dot = base.lastIndexOf('.', startIndex = dot - 1)
-            }
-        }
-
-        addToGroup(groups, rawName, rawName, isApp = false, sample)
+    @Test
+    fun emptyInputReturnsEmptyList() {
+        assertTrue(groupByOwner(emptyList()) { null }.isEmpty())
     }
 
-    val result = ArrayList<ProcessGroup>(groups.size)
-    for (group in groups.values) {
-        result.add(group.toProcessGroup())
-    }
-    result.sortWith(GROUP_PSS_DESC)
-    return result
-}
-
-private fun addToGroup(
-    groups: HashMap<String, MutableGroup>,
-    owner: String,
-    label: String,
-    isApp: Boolean,
-    sample: MeminfoParser.ProcessSample,
-) {
-    val existing = groups[owner]
-    if (existing != null) {
-        existing.add(sample)
-    } else {
-        groups[owner] = MutableGroup(owner, label, isApp, sample)
-    }
-}
-
-private class MutableGroup(
-    val owner: String,
-    val label: String,
-    val isApp: Boolean,
-    private val firstMember: MeminfoParser.ProcessSample,
-) {
-    var pssKb: Long = firstMember.pssKb
-        private set
-
-    private var extraMembers: ArrayList<MeminfoParser.ProcessSample>? = null
-
-    fun add(sample: MeminfoParser.ProcessSample) {
-        pssKb += sample.pssKb
-        val list = extraMembers
-        if (list == null) {
-            extraMembers = ArrayList<MeminfoParser.ProcessSample>(4).apply {
-                add(firstMember)
-                add(sample)
-            }
-        } else {
-            list.add(sample)
-        }
-    }
-
-    fun toProcessGroup(): ProcessGroup {
-        val list = extraMembers
-        val sortedMembers = when {
-            list == null -> listOf(firstMember)
-            list.size == 2 -> {
-                if (list[0].pssKb < list[1].pssKb) {
-                    val tmp = list[0]
-                    list[0] = list[1]
-                    list[1] = tmp
-                }
-                list
-            }
-            else -> {
-                list.sortWith(SAMPLE_PSS_DESC)
-                list
-            }
-        }
-        return ProcessGroup(
-            owner = owner,
-            label = label,
-            isApp = isApp,
-            pssKb = pssKb,
-            members = sortedMembers,
+    @Test
+    fun rollsHelperAndDottedPlayServicesIntoOwningApp() {
+        val labels = mapOf(
+            "com.android.chrome" to "Chrome",
+            "com.google.android.gms" to "Google Play services",
         )
+        val processes = listOf(
+            MeminfoParser.ProcessSample("com.android.chrome", 100, Kibibytes(120_000L)),
+            MeminfoParser.ProcessSample("com.android.chrome:privileged_process0", 101, Kibibytes(40_000L)),
+            MeminfoParser.ProcessSample("com.android.chrome:sandboxed_process0", 102, Kibibytes(80_000L)),
+            MeminfoParser.ProcessSample("com.google.android.gms.persistent", 200, Kibibytes(90_000L)),
+            MeminfoParser.ProcessSample("com.google.android.gms", 201, Kibibytes(60_000L)),
+        )
+
+        val groups = groupByOwner(processes) { labels[it] }
+
+        assertEquals(2, groups.size)
+        val chrome = groups[0]
+        assertEquals("com.android.chrome", chrome.owner)
+        assertEquals("Chrome", chrome.label)
+        assertTrue(chrome.isApp)
+        assertEquals(Kibibytes(240_000L), chrome.pss)
+        assertEquals(listOf(100, 102, 101), chrome.members.map { it.pid })
+
+        val gms = groups[1]
+        assertEquals("com.google.android.gms", gms.owner)
+        assertEquals("Google Play services", gms.label)
+        assertTrue(gms.isApp)
+        assertEquals(Kibibytes(150_000L), gms.pss)
+        assertEquals(listOf(200, 201), gms.members.map { it.pid })
+    }
+
+    @Test
+    fun stopsBeforeSingleSegmentAndroidFrameworkPackage() {
+        val labels = mapOf("android" to "Android System")
+        val processes = listOf(
+            MeminfoParser.ProcessSample("android.hardware.audio.service", 500, Kibibytes(25_000L)),
+        )
+
+        val groups = groupByOwner(processes) { labels[it] }
+
+        assertEquals(1, groups.size)
+        assertEquals("android.hardware.audio.service", groups[0].owner)
+        assertFalse(groups[0].isApp)
+    }
+
+    @Test
+    fun skipsAppLabelLookupForDotlessDaemons() {
+        val queried = ArrayList<String>()
+        val processes = listOf(
+            MeminfoParser.ProcessSample("surfaceflinger", 742, Kibibytes(18_000L)),
+            MeminfoParser.ProcessSample("zygote64", 611, Kibibytes(12_000L)),
+        )
+
+        val groups = groupByOwner(processes) { pkg ->
+            queried.add(pkg)
+            null
+        }
+
+        assertTrue(queried.isEmpty())
+        assertEquals(listOf("surfaceflinger", "zygote64"), groups.map { it.owner })
+        assertTrue(groups.none { it.isApp })
+    }
+
+    @Test
+    fun attributesIsolatedProcessToHostPackageBeforeNameLookup() {
+        val labels = mapOf(
+            "com.example.reader" to "Reader",
+            "com.google.android.webview" to "Android System WebView",
+        )
+        val processes = listOf(
+            MeminfoParser.ProcessSample("com.example.reader", 300, Kibibytes(50_000L)),
+            MeminfoParser.ProcessSample(
+                "com.google.android.webview:sandboxed_process0",
+                301,
+                Kibibytes(70_000L),
+            ),
+        )
+
+        val groups = groupByOwner(
+            processes = processes,
+            hostPackageOfPid = mapOf(301 to "com.example.reader"),
+        ) { labels[it] }
+
+        assertEquals(1, groups.size)
+        assertEquals("com.example.reader", groups[0].owner)
+        assertEquals("Reader", groups[0].label)
+        assertEquals(Kibibytes(120_000L), groups[0].pss)
+        assertEquals(listOf(301, 300), groups[0].members.map { it.pid })
     }
 }

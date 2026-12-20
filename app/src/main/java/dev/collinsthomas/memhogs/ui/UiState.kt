@@ -1,7 +1,11 @@
 package dev.collinsthomas.memhogs.ui
 
+import androidx.compose.runtime.Immutable
+import dev.collinsthomas.memhogs.mem.Bytes
+import dev.collinsthomas.memhogs.mem.Kibibytes
 import dev.collinsthomas.memhogs.shizuku.ShizukuAccess
 
+@Immutable
 data class MemhogsUiState(
     val access: ShizukuAccess = ShizukuAccess.NOT_RUNNING,
     val shizukuInstalled: Boolean = false,
@@ -13,24 +17,26 @@ data class MemhogsUiState(
     val reclaimResult: ReclaimResult? = null,
 )
 
-data class Gauge(val totalBytes: Long, val availBytes: Long, val low: Boolean)
+@Immutable
+data class Gauge(val total: Bytes, val avail: Bytes, val low: Boolean)
 
+@Immutable
 data class UiSnapshot(
-    val totalKb: Long,
-    val usedKb: Long,
+    val total: Kibibytes,
+    val used: Kibibytes,
     val totalText: String,
-    val usedText: String,
     val usedFraction: Float,
     val processCount: Int,
     val groups: List<UiGroup>,
 )
 
+@Immutable
 data class UiGroup(
     val key: String,
     val label: String,
     val isApp: Boolean,
     val memText: String,
-    val memKb: Long,
+    val mem: Kibibytes,
     val shareOfRam: Double,
     val shareText: String,
     val canReclaim: Boolean,
@@ -38,17 +44,23 @@ data class UiGroup(
     val members: List<UiMember>,
 )
 
+@Immutable
 data class UiMember(val name: String, val pid: Int, val memText: String)
 
+@Immutable
 sealed interface LoadError {
     data object EmptyMeminfo : LoadError
     data object ShellDidNotStart : LoadError
     data class Failed(val detail: String) : LoadError
 }
 
+@Immutable
 sealed interface ReclaimResult {
     val labels: List<String>
 
-    data class Reclaimed(override val labels: List<String>, val freedKb: Long) : ReclaimResult
+    @Immutable
+    data class Reclaimed(override val labels: List<String>, val freed: Kibibytes) : ReclaimResult
+
+    @Immutable
     data class NothingToReclaim(override val labels: List<String>) : ReclaimResult
 }

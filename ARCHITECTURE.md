@@ -8,11 +8,11 @@ Gradle module (`app`) and one screen.
 
 ```
 Shizuku server (shell UID)
-  ├─ ShellService.meminfo()            shizuku/   runs `dumpsys meminfo`
-  └─ ShellService.activityProcesses()  shizuku/   runs `dumpsys activity lru`
+  ├─ ShellService.meminfo()            shizuku/   Binder dump("meminfo"), compacted (fallback: `dumpsys meminfo`)
+  └─ ShellService.activityProcesses()  shizuku/   Binder dump("activity", "lru") (fallback: `dumpsys activity lru`)
        │  raw text over binder
        ▼
-MeminfoParser.parse()                   mem/       text → Snapshot of ProcessSample
+MeminfoParser.parse()                   mem/       text → Snapshot of ProcessSample (Kibibytes)
 ActivityLruParser                       mem/       text → isolated pid → host app uid
 groupByOwner()                          mem/       ProcessSample → AppGroup
        │
@@ -25,7 +25,7 @@ MemhogsApp and its composables          ui/        stateless; render state, emit
 ```
 
 Reclaim runs the other way: `MemhogsViewModel.reclaimBackgroundMemory()` →
-`ShellService.killBackgroundProcesses()` → `am kill`, once for each selected
+`ShellService.killBackgroundProcesses()` → `IActivityManager.killBackgroundProcesses` (fallback: `cmd activity kill`), once for each selected
 package. The ViewModel then measures again and turns the before/after
 difference, summed across the packages, into a `ReclaimResult` through
 `PendingReclaim`.
@@ -34,7 +34,7 @@ difference, summed across the packages, into a `ReclaimResult` through
 
 | Package | Owns | May depend on |
 |---|---|---|
-| `mem/` | Parsing `dumpsys` output, grouping processes by owner package | Kotlin stdlib only |
+| `mem/` | Parsing `dumpsys` output, grouping processes by owner package, `Kibibytes`/`Bytes` value classes | Kotlin stdlib only |
 | `shizuku/` | The privileged `ShellService`, binding it (`ShizukuConnection`), package-name validation | Android, Shizuku |
 | `ui/` | UI state types, mapping to them, formatting, composables, palette | `mem/`, `ShizukuAccess` enum, Compose |
 | root | `MainActivity` (intents, system settings), `MemhogsViewModel` (orchestration) | everything |
@@ -66,7 +66,12 @@ and `groupByOwner` uses it before looking at the name.
 **Shizuku user service.** Normal apps cannot read other apps' memory.
 Shizuku runs `ShellService` in its own process with the shell UID. That
 service is the only code that runs with elevated privilege. It exposes
-typed operations and never accepts a raw command. AIDL transaction codes
+typed operations and never accepts a raw command. Where Android's binder
+services are reachable, it calls `IBinder.dump` and `IActivityManager`
+directly without spawning subprocesses, falling back to `dumpsys` and
+`cmd activity` if reflection is blocked. `meminfo()` strips unused OOM
+and category sections before returning over Binder so large dumps stay
+well below Binder's transaction buffer limit. AIDL transaction codes
 are append-only. Code 2 (the old `run(command)`) is retired and must not be
 reused.
 

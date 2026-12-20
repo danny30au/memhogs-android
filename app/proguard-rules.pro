@@ -25,13 +25,6 @@
     public static void checkFieldIsNotNull(java.lang.Object, java.lang.String, java.lang.String);
 }
 
-# Eliminate coroutines debug assertions and stack-trace recovery in release builds.
--assumenosideeffects class kotlinx.coroutines.DebugKt {
-    public static boolean getASSERTIONS_ENABLED() return false;
-    public static boolean getDEBUG() return false;
-    public static boolean getRECOVER_STACK_TRACES() return false;
-}
-
 # Strip verbose, debug, and info logging (and their string allocations) in release builds.
 -assumenosideeffects class android.util.Log {
     public static int v(...) return 0;

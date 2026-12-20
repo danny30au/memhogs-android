@@ -5,7 +5,6 @@ import androidx.compose.animation.core.AnimationVector1D
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
@@ -25,12 +24,13 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
@@ -38,7 +38,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.collinsthomas.memhogs.R
+import dev.collinsthomas.memhogs.mem.Kibibytes
 import kotlin.math.ceil
+import kotlin.math.roundToLong
 
 @Composable
 internal fun Header(
@@ -76,73 +78,91 @@ internal fun Header(
         RefreshGlyph(refreshing, motion, onRefresh)
     }
 
-    val (usedFraction, line) = when {
+    when {
         snapshot != null -> {
-            val used by animateFloatAsState(
-                targetValue = snapshot.usedKb.toFloat(),
-                animationSpec = tween(900),
-                label = "used",
-            )
-            snapshot.usedFraction to pluralStringResource(
-                R.plurals.header_used_with_processes,
-                snapshot.processCount,
-                humanReadableKb(used.toLong()),
-                snapshot.totalText,
-                snapshot.processCount,
-            )
+            RamGauge(usedFraction = snapshot.usedFraction, motion = motion)
+            SnapshotUsageLine(snapshot = snapshot, motion = motion)
         }
         gauge != null -> {
-            val used = gauge.totalBytes - gauge.availBytes
-            val fraction = if (gauge.totalBytes > 0) used.toFloat() / gauge.totalBytes else 0f
-            fraction to
+            val used = gauge.total - gauge.avail
+            RamGauge(usedFraction = used.fractionOf(gauge.total), motion = motion)
+            Text(
                 stringResource(
                     R.string.header_used,
-                    humanReadableKb(used / 1024),
-                    humanReadableKb(
-                        gauge.totalBytes / 1024,
-                    ),
-                )
+                    humanReadableKb(used.toKibibytes()),
+                    humanReadableKb(gauge.total.toKibibytes()),
+                ),
+                fontFamily = Mono,
+                fontSize = 12.sp,
+                color = Palette.Dim,
+                modifier = Modifier.padding(top = 7.dp, bottom = 8.dp),
+            )
         }
-        else -> 0f to ""
     }
-    if (line.isNotEmpty()) {
-        RamGauge(usedFraction = usedFraction)
-        Text(
-            line,
-            fontFamily = Mono,
-            fontSize = 12.sp,
-            color = Palette.Dim,
-            modifier = Modifier.padding(top = 7.dp, bottom = 8.dp),
-        )
+}
+
+@Composable
+private fun SnapshotUsageLine(snapshot: UiSnapshot, motion: Boolean) {
+    var startKb by remember { mutableLongStateOf(snapshot.used.value) }
+    var targetKb by remember { mutableLongStateOf(snapshot.used.value) }
+    val progress = remember { Animatable(1f) }
+
+    LaunchedEffect(snapshot.used, motion) {
+        val nextKb = snapshot.used.value
+        if (!motion || nextKb == targetKb) {
+            startKb = nextKb
+            targetKb = nextKb
+            progress.snapTo(1f)
+            return@LaunchedEffect
+        }
+        startKb = startKb + ((targetKb - startKb) * progress.value).roundToLong()
+        targetKb = nextKb
+        progress.snapTo(0f)
+        progress.animateTo(1f, tween(900))
     }
+
+    val displayedKb = Kibibytes(startKb + ((targetKb - startKb) * progress.value).roundToLong())
+    Text(
+        pluralStringResource(
+            R.plurals.header_used_with_processes,
+            snapshot.processCount,
+            humanReadableKb(displayedKb),
+            snapshot.totalText,
+            snapshot.processCount,
+        ),
+        fontFamily = Mono,
+        fontSize = 12.sp,
+        color = Palette.Dim,
+        modifier = Modifier.padding(top = 7.dp, bottom = 8.dp),
+    )
 }
 
 @Composable
 private fun LiveChip(live: Boolean, motion: Boolean, onToggle: () -> Unit) {
     val color = if (live) Palette.Green else Palette.Dim
+    val pulseAlpha: State<Float>? = if (live && motion) {
+        val transition = rememberInfiniteTransition(label = "live")
+        transition.animateFloat(
+            initialValue = 1f,
+            targetValue = 0.25f,
+            animationSpec = infiniteRepeatable(tween(700), RepeatMode.Reverse),
+            label = "pulse",
+        )
+    } else {
+        null
+    }
     Row(
         Modifier
             .clickable(onClick = onToggle)
-            .padding(4.dp),
+            .padding(horizontal = 6.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        val alpha: Float = if (live && motion) {
-            val transition = rememberInfiniteTransition(label = "live")
-            transition.animateFloat(
-                initialValue = 1f,
-                targetValue = 0.25f,
-                animationSpec = infiniteRepeatable(tween(700), RepeatMode.Reverse),
-                label = "pulse",
-            ).value
-        } else if (live) {
-            1f
-        } else {
-            0.5f
-        }
         Box(
             Modifier
                 .size(7.dp)
-                .graphicsLayer { this.alpha = alpha }
+                .graphicsLayer {
+                    alpha = pulseAlpha?.value ?: if (live) 1f else 0.5f
+                }
                 .background(color, CircleShape),
         )
         Spacer(Modifier.width(6.dp))
@@ -154,7 +174,11 @@ private fun LiveChip(live: Boolean, motion: Boolean, onToggle: () -> Unit) {
 private fun RefreshGlyph(refreshing: Boolean, motion: Boolean, onRefresh: () -> Unit) {
     val angle = remember { Animatable(0f) }
     LaunchedEffect(refreshing, motion) {
-        if (refreshing && motion) angle.spinForever() else angle.settleAtNextFullTurn()
+        when {
+            refreshing && motion -> angle.spinForever()
+            motion -> angle.settleAtNextFullTurn()
+            else -> angle.snapTo(0f)
+        }
     }
     Icon(
         Icons.Filled.Refresh,
@@ -162,9 +186,9 @@ private fun RefreshGlyph(refreshing: Boolean, motion: Boolean, onRefresh: () -> 
         tint = if (refreshing) Palette.Amber else Palette.Dim,
         modifier = Modifier
             .clickable(enabled = !refreshing, onClick = onRefresh)
-            .padding(6.dp)
+            .padding(8.dp)
             .size(22.dp)
-            .rotate(angle.value),
+            .graphicsLayer { rotationZ = angle.value },
     )
 }
 

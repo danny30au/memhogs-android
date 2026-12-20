@@ -1,6 +1,9 @@
 package dev.collinsthomas.memhogs.shizuku
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -16,6 +19,8 @@ class PackageNamesTest {
         )
         for (name in valid) {
             assertTrue("Expected valid: $name", isValidPackageName(name))
+            assertEquals(name, PackageName.parse(name).value)
+            assertEquals(name, PackageName.parseOrNull(name)?.value)
         }
     }
 
@@ -36,6 +41,10 @@ class PackageNamesTest {
         )
         for (name in invalid) {
             assertFalse("Expected invalid: $name", isValidPackageName(name))
+            assertNull(PackageName.parseOrNull(name))
+            assertThrows(IllegalArgumentException::class.java) {
+                PackageName.parse(name)
+            }
         }
     }
 
@@ -50,6 +59,16 @@ class PackageNamesTest {
         )
         for (name in invalid) {
             assertFalse("Expected invalid: $name", isValidPackageName(name))
+            assertNull(PackageName.parseOrNull(name))
         }
+    }
+
+    @Test
+    fun rejectsOverlongPackageNames() {
+        val maxLen = "a." + "b".repeat(253)
+        val tooLong = "a." + "b".repeat(254)
+        assertTrue(isValidPackageName(maxLen))
+        assertFalse(isValidPackageName(tooLong))
+        assertNull(PackageName.parseOrNull(tooLong))
     }
 }

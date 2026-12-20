@@ -1,7 +1,12 @@
 package dev.collinsthomas.memhogs.ui
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.foundation.background
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -10,11 +15,11 @@ import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -23,9 +28,14 @@ import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import dev.collinsthomas.memhogs.R
 import dev.collinsthomas.memhogs.shizuku.ShizukuAccess
 import kotlinx.coroutines.delay
+
+private const val LIVE_REFRESH_INTERVAL_MILLIS = 5_000L
 
 @Composable
 fun MemhogsApp(
@@ -37,26 +47,23 @@ fun MemhogsApp(
     onReclaim: (Set<String>) -> Unit,
     onForceStop: (Set<String>) -> Unit,
 ) {
-    MaterialTheme(
-        colorScheme = darkColorScheme(
-            background = Palette.Background,
-            surface = Palette.Surface,
-            primary = Palette.Amber,
-            onPrimary = Palette.Background,
-            onBackground = Palette.Text,
-            onSurface = Palette.Text,
-        ),
-    ) {
+    MaterialTheme(colorScheme = MemhogsColorScheme) {
         Surface(Modifier.fillMaxSize(), color = Palette.Background) {
             val access = state.access
             val motion = state.motion
             var live by rememberSaveable { mutableStateOf(false) }
-            LaunchedEffect(live, access) {
-                while (live && access == ShizukuAccess.READY) {
-                    onRefresh()
-                    delay(5000)
+            val lifecycleOwner = LocalLifecycleOwner.current
+            LaunchedEffect(live, access, lifecycleOwner) {
+                if (!live || access != ShizukuAccess.READY) return@LaunchedEffect
+                lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    while (true) {
+                        onRefresh()
+                        delay(LIVE_REFRESH_INTERVAL_MILLIS)
+                    }
                 }
             }
+            var displayedReclaimResult by remember { mutableStateOf<ReclaimResult?>(null) }
+            if (state.reclaimResult != null) displayedReclaimResult = state.reclaimResult
             Column(
                 Modifier
                     .fillMaxSize()
@@ -73,9 +80,13 @@ fun MemhogsApp(
                     onRefresh = onRefresh,
                     onToggleLive = { live = !live },
                 )
-                AnimatedVisibility(visible = state.reclaimResult != null) {
+                AnimatedVisibility(
+                    visible = state.reclaimResult != null,
+                    enter = if (motion) fadeIn() + expandVertically() else EnterTransition.None,
+                    exit = if (motion) fadeOut() + shrinkVertically() else ExitTransition.None,
+                ) {
                     Text(
-                        state.reclaimResult?.message() ?: "",
+                        displayedReclaimResult?.message() ?: "",
                         fontFamily = Mono,
                         fontSize = 12.sp,
                         color = Palette.Green,
@@ -92,7 +103,12 @@ fun MemhogsApp(
                     )
                     ShizukuAccess.NEEDS_PERMISSION -> PermissionScreen(motion, onRequestPermission)
                     ShizukuAccess.READY -> when {
-                        state.error != null -> ErrorScreen(state.error.message(), state.error.hint(), motion, onRefresh)
+                        state.error != null -> ErrorScreen(
+                            state.error.message(),
+                            state.error.hint(),
+                            motion,
+                            onRefresh,
+                        )
                         state.snapshot == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             EatingLoader(motion)
                         }
@@ -108,7 +124,7 @@ fun MemhogsApp(
 private fun ReclaimResult.message(): String {
     val subject = appsSubject(labels)
     return when (this) {
-        is ReclaimResult.Reclaimed -> stringResource(R.string.reclaim_freed, subject, humanReadableKb(freedKb))
+        is ReclaimResult.Reclaimed -> stringResource(R.string.reclaim_freed, subject, humanReadableKb(freed))
         is ReclaimResult.NothingToReclaim -> stringResource(R.string.reclaim_nothing, subject)
     }
 }

@@ -3,22 +3,20 @@ package dev.collinsthomas.memhogs.mem
 private const val HELPER_PROCESS_SEPARATOR = ':'
 private const val PACKAGE_SEGMENT_SEPARATOR = '.'
 
-private val MEMBER_PSS_DESC = Comparator<Member> { a, b ->
-    b.pssKb.compareTo(a.pssKb)
+private val SAMPLE_PSS_DESC = Comparator<MeminfoParser.ProcessSample> { a, b ->
+    b.pss.value.compareTo(a.pss.value)
 }
 
 private val GROUP_PSS_DESC = Comparator<AppGroup> { a, b ->
-    b.pssKb.compareTo(a.pssKb)
+    b.pss.value.compareTo(a.pss.value)
 }
-
-data class Member(val processName: String, val pid: Int, val pssKb: Long)
 
 data class AppGroup(
     val owner: String,
     val label: String,
     val isApp: Boolean,
-    val pssKb: Long,
-    val members: List<Member>,
+    val pss: Kibibytes,
+    val members: List<MeminfoParser.ProcessSample>,
 )
 
 fun groupByOwner(
@@ -28,7 +26,7 @@ fun groupByOwner(
 ): List<AppGroup> {
     if (processes.isEmpty()) return emptyList()
 
-    val groups = HashMap<String, MutableGroup>(processes.size)
+    val groups = HashMap<String, MutableGroup>((processes.size * 4) / 3 + 1)
     val missCache = HashSet<String>()
 
     processLoop@ for (sample in processes) {
@@ -47,7 +45,7 @@ fun groupByOwner(
                     owner = hostPkg,
                     label = hostLabel ?: hostPkg,
                     isApp = hostLabel != null,
-                    firstSample = sample,
+                    firstMember = sample,
                 )
             }
             continue@processLoop
@@ -56,24 +54,23 @@ fun groupByOwner(
         val rawName = sample.name
         val colon = rawName.indexOf(HELPER_PROCESS_SEPARATOR)
         val base = if (colon >= 0) rawName.substring(0, colon) else rawName
+        val firstDot = base.indexOf(PACKAGE_SEGMENT_SEPARATOR)
 
-        val existingBase = groups[base]
-        if (existingBase != null && existingBase.isApp) {
-            existingBase.add(sample)
-            continue@processLoop
-        }
-        if (base !in missCache) {
-            val label = appLabelOf(base)
-            if (label != null) {
-                addToGroup(groups, base, label, isApp = true, sample)
+        if (firstDot > 0) {
+            val existingBase = groups[base]
+            if (existingBase != null && existingBase.isApp) {
+                existingBase.add(sample)
                 continue@processLoop
             }
-            missCache.add(base)
-        }
+            if (base !in missCache) {
+                val label = appLabelOf(base)
+                if (label != null) {
+                    putAppSample(groups, existingBase, base, label, sample)
+                    continue@processLoop
+                }
+                missCache.add(base)
+            }
 
-        // Walk enclosing dot-separated packages, stopping before single-segment names (e.g. "android")
-        val firstDot = base.indexOf(PACKAGE_SEGMENT_SEPARATOR)
-        if (firstDot > 0) {
             var dot = base.lastIndexOf(PACKAGE_SEGMENT_SEPARATOR)
             while (dot > firstDot) {
                 val prefix = base.substring(0, dot)
@@ -85,7 +82,7 @@ fun groupByOwner(
                 if (prefix !in missCache) {
                     val label = appLabelOf(prefix)
                     if (label != null) {
-                        addToGroup(groups, prefix, label, isApp = true, sample)
+                        putAppSample(groups, existingPrefix, prefix, label, sample)
                         continue@processLoop
                     }
                     missCache.add(prefix)
@@ -94,7 +91,12 @@ fun groupByOwner(
             }
         }
 
-        addToGroup(groups, base, base, isApp = false, sample)
+        val existingDaemon = groups[base]
+        if (existingDaemon != null) {
+            existingDaemon.add(sample)
+        } else {
+            groups[base] = MutableGroup(owner = base, label = base, isApp = false, firstMember = sample)
+        }
     }
 
     val result = ArrayList<AppGroup>(groups.size)
@@ -105,18 +107,17 @@ fun groupByOwner(
     return result
 }
 
-private fun addToGroup(
+private fun putAppSample(
     groups: HashMap<String, MutableGroup>,
+    existing: MutableGroup?,
     owner: String,
     label: String,
-    isApp: Boolean,
     sample: MeminfoParser.ProcessSample,
 ) {
-    val existing = groups[owner]
     if (existing != null) {
         existing.add(sample)
     } else {
-        groups[owner] = MutableGroup(owner, label, isApp, sample)
+        groups[owner] = MutableGroup(owner = owner, label = label, isApp = true, firstMember = sample)
     }
 }
 
@@ -124,25 +125,21 @@ private class MutableGroup(
     val owner: String,
     val label: String,
     val isApp: Boolean,
-    firstSample: MeminfoParser.ProcessSample,
+    private val firstMember: MeminfoParser.ProcessSample,
 ) {
-    private val firstMember = Member(firstSample.name, firstSample.pid, firstSample.pssKb)
-    var pssKb: Long = firstSample.pssKb
-        private set
-
-    private var extraMembers: ArrayList<Member>? = null
+    private var pssKb: Long = firstMember.pss.value
+    private var extraMembers: ArrayList<MeminfoParser.ProcessSample>? = null
 
     fun add(sample: MeminfoParser.ProcessSample) {
-        pssKb += sample.pssKb
-        val member = Member(sample.name, sample.pid, sample.pssKb)
+        pssKb += sample.pss.value
         val list = extraMembers
         if (list == null) {
-            extraMembers = ArrayList<Member>(4).apply {
+            extraMembers = ArrayList<MeminfoParser.ProcessSample>(4).apply {
                 add(firstMember)
-                add(member)
+                add(sample)
             }
         } else {
-            list.add(member)
+            list.add(sample)
         }
     }
 
@@ -151,7 +148,7 @@ private class MutableGroup(
         val sortedMembers = when {
             list == null -> listOf(firstMember)
             list.size == 2 -> {
-                if (list[0].pssKb < list[1].pssKb) {
+                if (list[0].pss.value < list[1].pss.value) {
                     val tmp = list[0]
                     list[0] = list[1]
                     list[1] = tmp
@@ -159,7 +156,7 @@ private class MutableGroup(
                 list
             }
             else -> {
-                list.sortWith(MEMBER_PSS_DESC)
+                list.sortWith(SAMPLE_PSS_DESC)
                 list
             }
         }
@@ -167,7 +164,7 @@ private class MutableGroup(
             owner = owner,
             label = label,
             isApp = isApp,
-            pssKb = pssKb,
+            pss = Kibibytes(pssKb),
             members = sortedMembers,
         )
     }

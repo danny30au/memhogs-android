@@ -3,10 +3,10 @@ package dev.collinsthomas.memhogs
 import android.app.ActivityManager
 import android.app.Application
 import android.content.pm.ApplicationInfo
-import android.content.pm.PackageManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.collinsthomas.memhogs.mem.ActivityLruParser
+import dev.collinsthomas.memhogs.mem.Bytes
 import dev.collinsthomas.memhogs.mem.MeminfoParser
 import dev.collinsthomas.memhogs.shizuku.SHIZUKU_PACKAGE
 import dev.collinsthomas.memhogs.shizuku.ShizukuAccess
@@ -30,16 +30,19 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
 private const val RECLAIM_SETTLE_MILLIS = 900L
 private const val RECLAIM_MESSAGE_MILLIS = 5_000L
+private const val MAX_CONCURRENT_STOPS = 4
 
 class MemhogsViewModel(application: Application) :
     AndroidViewModel(application),
     ShizukuConnection.Listener {
 
-    private data class AppMeta(val label: String?, val isPersistent: Boolean)
+    private data class InstalledApp(val info: ApplicationInfo, val isPersistent: Boolean)
 
     private val packageManager = application.packageManager
     private val activityManager = application.getSystemService(ActivityManager::class.java)
@@ -48,13 +51,15 @@ class MemhogsViewModel(application: Application) :
     private val mutableState = MutableStateFlow(MemhogsUiState())
     val state: StateFlow<MemhogsUiState> = mutableState.asStateFlow()
 
-    // Caches avoid repeated PackageManager Binder IPCs across refreshes
-    private val appMetaCache = ConcurrentHashMap<String, AppMeta>()
+    @Volatile
+    private var installedApps: Map<String, InstalledApp> = emptyMap()
+    private val labelCache = ConcurrentHashMap<String, String>()
     private val uidPackageCache = ConcurrentHashMap<Int, String>()
 
-    private var pendingReclaim: PendingReclaim? = null
+    private var resumeJob: Job? = null
     private var reclaimMessageJob: Job? = null
     private var snapshotJob: Job? = null
+    private var reclaimJob: Job? = null
 
     init {
         shizuku.start()
@@ -62,9 +67,11 @@ class MemhogsViewModel(application: Application) :
 
     fun onResume(animationsEnabled: Boolean) {
         shizuku.evaluateAccess()
-        viewModelScope.launch {
+        resumeJob?.cancel()
+        resumeJob = viewModelScope.launch {
             val (installed, gauge) = withContext(Dispatchers.IO) {
-                isInstalled(SHIZUKU_PACKAGE) to readGauge()
+                val apps = refreshInstalledApps()
+                (SHIZUKU_PACKAGE in apps) to readGauge()
             }
             mutableState.update {
                 it.copy(
@@ -78,9 +85,12 @@ class MemhogsViewModel(application: Application) :
 
     fun refresh() {
         shizuku.evaluateAccess()
-        viewModelScope.launch {
-            val gauge = withContext(Dispatchers.IO) { readGauge() }
-            mutableState.update { it.copy(gauge = gauge, error = null) }
+        if (shizuku.shell == null) {
+            viewModelScope.launch {
+                val gauge = withContext(Dispatchers.IO) { readGauge() }
+                mutableState.update { it.copy(gauge = gauge, error = null) }
+            }
+            return
         }
         loadSnapshot()
     }
@@ -105,18 +115,21 @@ class MemhogsViewModel(application: Application) :
         val shell = shizuku.shell ?: return
         val snapshot = state.value.snapshot ?: return
         val pending = PendingReclaim.of(snapshot, packageNames, eligible) ?: return
-        pendingReclaim = pending
-        viewModelScope.launch {
+        reclaimJob?.cancel()
+        reclaimJob = viewModelScope.launch {
             reportingFailures {
                 withContext(Dispatchers.IO) {
+                    val limiter = Semaphore(MAX_CONCURRENT_STOPS)
                     coroutineScope {
                         pending.packageNames.map { pkg ->
-                            async { shell.stop(pkg) }
+                            async {
+                                limiter.withPermit { shell.stop(pkg) }
+                            }
                         }.awaitAll()
                     }
                 }
                 delay(RECLAIM_SETTLE_MILLIS)
-                loadSnapshot()
+                loadSnapshot(pending = pending, forceRestart = true)
             }
         }
     }
@@ -141,25 +154,30 @@ class MemhogsViewModel(application: Application) :
         shizuku.stop()
     }
 
-    private fun loadSnapshot() {
+    private fun loadSnapshot(pending: PendingReclaim? = null, forceRestart: Boolean = false) {
         val shell = shizuku.shell ?: return
-        if (snapshotJob?.isActive == true) return
+        if (forceRestart) {
+            snapshotJob?.cancel()
+        } else if (snapshotJob?.isActive == true) {
+            return
+        }
         mutableState.update { it.copy(refreshing = true, error = null) }
         snapshotJob = viewModelScope.launch {
             try {
-                reportingFailures { measure(shell) }
+                reportingFailures { measure(shell, pending) }
             } finally {
                 mutableState.update { it.copy(refreshing = false) }
             }
         }
     }
 
-    private suspend fun measure(shell: IShellService) {
+    private suspend fun measure(shell: IShellService, pending: PendingReclaim?) {
         val (meminfo, activityProcesses, gauge) = withContext(Dispatchers.IO) {
             coroutineScope {
                 val meminfoDeferred = async { shell.meminfo() }
                 val processesDeferred = async { shell.activityProcesses() }
                 val gaugeDeferred = async { readGauge() }
+                if (installedApps.isEmpty()) refreshInstalledApps()
                 Triple(
                     meminfoDeferred.await(),
                     processesDeferred.await(),
@@ -168,26 +186,31 @@ class MemhogsViewModel(application: Application) :
             }
         }
 
-        val snapshot = withContext(Dispatchers.Default) {
-            val parsed = MeminfoParser.parse(meminfo)
-            if (parsed.processes.isEmpty()) return@withContext null
-
-            val hostPackages = hostPackagesOfIsolatedProcesses(activityProcesses)
-            parsed.toUiSnapshot(
-                appLabelOf = { appMeta(it).label },
-                ownPackage = BuildConfig.APPLICATION_ID,
-                isPersistentApp = { appMeta(it).isPersistent },
-                hostPackageOfPid = hostPackages,
-            )
+        val (parsed, hostUids) = withContext(Dispatchers.Default) {
+            MeminfoParser.parse(meminfo) to ActivityLruParser.hostUidsOfIsolatedProcesses(activityProcesses)
         }
 
-        if (snapshot == null) {
+        if (parsed.processes.isEmpty()) {
             mutableState.update { it.copy(gauge = gauge, error = LoadError.EmptyMeminfo) }
             return
         }
 
-        val pending = pendingReclaim
-        pendingReclaim = null
+        val apps = installedApps
+        val (hostPackages, resolvedLabels) = withContext(Dispatchers.IO) {
+            val hosts = hostPackagesOfIsolatedProcesses(hostUids)
+            val labels = resolveLabelsFor(parsed.processes, hosts, apps)
+            hosts to labels
+        }
+
+        val snapshot = withContext(Dispatchers.Default) {
+            parsed.toUiSnapshot(
+                appLabelOf = { resolvedLabels[it] },
+                ownPackage = BuildConfig.APPLICATION_ID,
+                isPersistentApp = { apps[it]?.isPersistent == true },
+                hostPackageOfPid = hostPackages,
+            )
+        }
+
         val reclaimResult = pending?.resultAgainst(snapshot)
 
         mutableState.update {
@@ -218,20 +241,33 @@ class MemhogsViewModel(application: Application) :
     }
 
     private fun showFailure(error: Throwable) {
-        pendingReclaim = null
         mutableState.update { it.copy(error = LoadError.Failed(error.message ?: error.toString())) }
     }
 
     private fun readGauge(): Gauge {
         val info = ActivityManager.MemoryInfo()
         activityManager.getMemoryInfo(info)
-        return Gauge(totalBytes = info.totalMem, availBytes = info.availMem, low = info.lowMemory)
+        return Gauge(total = Bytes(info.totalMem), avail = Bytes(info.availMem), low = info.lowMemory)
     }
 
-    private fun hostPackagesOfIsolatedProcesses(activityProcesses: String): Map<Int, String> {
-        val hostUids = ActivityLruParser.hostUidsOfIsolatedProcesses(activityProcesses)
+    private fun refreshInstalledApps(): Map<String, InstalledApp> {
+        val list = packageManager.getInstalledApplications(0)
+        val map = HashMap<String, InstalledApp>((list.size * 4) / 3 + 1)
+        for (info in list) {
+            map[info.packageName] = InstalledApp(
+                info = info,
+                isPersistent = (info.flags and ApplicationInfo.FLAG_PERSISTENT) != 0,
+            )
+        }
+        installedApps = map
+        labelCache.keys.retainAll(map.keys)
+        uidPackageCache.clear()
+        return map
+    }
+
+    private fun hostPackagesOfIsolatedProcesses(hostUids: Map<Int, Int>): Map<Int, String> {
         if (hostUids.isEmpty()) return emptyMap()
-        val result = HashMap<Int, String>(hostUids.size)
+        val result = HashMap<Int, String>((hostUids.size * 4) / 3 + 1)
         for ((pid, hostUid) in hostUids) {
             val pkg = packageOfUid(hostUid)
             if (pkg != null) result[pid] = pkg
@@ -246,24 +282,44 @@ class MemhogsViewModel(application: Application) :
         return pkg
     }
 
-    private fun appMeta(packageName: String): AppMeta =
-        appMetaCache.computeIfAbsent(packageName) { pkg ->
-            val info = applicationInfo(pkg)
-            if (info == null) {
-                AppMeta(label = null, isPersistent = false)
-            } else {
-                AppMeta(
-                    label = packageManager.getApplicationLabel(info).toString(),
-                    isPersistent = (info.flags and ApplicationInfo.FLAG_PERSISTENT) != 0,
-                )
+    private fun resolveLabelsFor(
+        processes: List<MeminfoParser.ProcessSample>,
+        hostPackages: Map<Int, String>,
+        apps: Map<String, InstalledApp>,
+    ): Map<String, String> {
+        val labels = HashMap<String, String>(processes.size)
+        for (pkg in hostPackages.values) {
+            resolveLabelIfInstalled(pkg, apps, labels)
+        }
+        for (sample in processes) {
+            val rawName = sample.name
+            val colon = rawName.indexOf(':')
+            val base = if (colon >= 0) rawName.substring(0, colon) else rawName
+            val firstDot = base.indexOf('.')
+            if (firstDot <= 0) continue
+
+            if (resolveLabelIfInstalled(base, apps, labels)) continue
+            var dot = base.lastIndexOf('.')
+            while (dot > firstDot) {
+                val prefix = base.substring(0, dot)
+                if (resolveLabelIfInstalled(prefix, apps, labels)) break
+                dot = base.lastIndexOf('.', startIndex = dot - 1)
             }
         }
+        return labels
+    }
 
-    private fun isInstalled(packageName: String): Boolean = applicationInfo(packageName) != null
-
-    private fun applicationInfo(packageName: String): ApplicationInfo? = try {
-        packageManager.getApplicationInfo(packageName, 0)
-    } catch (_: PackageManager.NameNotFoundException) {
-        null
+    private fun resolveLabelIfInstalled(
+        packageName: String,
+        apps: Map<String, InstalledApp>,
+        out: HashMap<String, String>,
+    ): Boolean {
+        val app = apps[packageName] ?: return false
+        if (packageName !in out) {
+            out[packageName] = labelCache.computeIfAbsent(packageName) {
+                packageManager.getApplicationLabel(app.info).toString()
+            }
+        }
+        return true
     }
 }

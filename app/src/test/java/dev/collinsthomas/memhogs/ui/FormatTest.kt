@@ -1,35 +1,53 @@
 package dev.collinsthomas.memhogs.ui
 
-import kotlin.math.roundToLong
+import dev.collinsthomas.memhogs.mem.Bytes
+import dev.collinsthomas.memhogs.mem.Kibibytes
+import org.junit.Assert.assertEquals
+import org.junit.Test
 
-private const val KB_PER_MIB = 1024L
-private const val KB_PER_GIB = 1024L * 1024L
-private const val TENTHS_PER_MIB = 10.0 / 1024.0
-private const val TENTHS_PER_GIB = 10.0 / (1024.0 * 1024.0)
+class FormatTest {
 
-fun humanReadableKb(kb: Long): String {
-    if (kb <= 0L) return "0 B"
-    if (kb < KB_PER_MIB) {
-        return StringBuilder(12).append(kb).append(".0 KiB").toString()
+    @Test
+    fun formatsZeroAndNegativeAsZeroBytes() {
+        assertEquals("0 B", humanReadableKb(Kibibytes.ZERO))
+        assertEquals("0 B", humanReadableKb(Kibibytes(-128L)))
     }
-    if (kb < KB_PER_GIB) {
-        return formatTenths((kb * TENTHS_PER_MIB).roundToLong(), " MiB")
+
+    @Test
+    fun formatsBinaryUnitsAcrossThresholds() {
+        assertEquals("1.0 KiB", humanReadableKb(Kibibytes(1L)))
+        assertEquals("512.0 KiB", humanReadableKb(Kibibytes(512L)))
+        assertEquals("1.0 MiB", humanReadableKb(Kibibytes(1024L)))
+        assertEquals("1.5 MiB", humanReadableKb(Kibibytes(1536L)))
+        assertEquals("1.0 GiB", humanReadableKb(Kibibytes(1024L * 1024L)))
+        assertEquals("1.0 TiB", humanReadableKb(Kibibytes(1024L * 1024L * 1024L)))
     }
-    return formatTenths((kb * TENTHS_PER_GIB).roundToLong(), " GiB")
-}
 
-internal fun formatSharePercent(share: Double): String {
-    if (share <= 0.0) return "0.0%"
-    return formatTenths((share * 1000.0).roundToLong(), "%")
-}
+    @Test
+    fun promotesUnitWhenTenthsRoundingHitsBoundary() {
+        assertEquals("1.0 GiB", humanReadableKb(Kibibytes(1024L * 1024L - 1L)))
+        assertEquals("1.0 MiB", humanReadableKb(Kibibytes(1024L)))
+    }
 
-private fun formatTenths(tenths: Long, suffix: String): String {
-    val whole = tenths / 10L
-    val frac = tenths % 10L
-    return StringBuilder(12)
-        .append(whole)
-        .append('.')
-        .append(frac)
-        .append(suffix)
-        .toString()
+    @Test
+    fun formatsMaxLongWithoutOverflow() {
+        assertEquals("8192.0 EiB", humanReadableKb(Kibibytes(Long.MAX_VALUE)))
+    }
+
+    @Test
+    fun formatsPercentages() {
+        assertEquals("0.0%", percent(-0.5))
+        assertEquals("0.0%", percent(0.0))
+        assertEquals("15.3%", percent(0.1534))
+        assertEquals("100.0%", percent(1.0))
+    }
+
+    @Test
+    fun valueClassConversionsAndFractionsHandleZeroTotals() {
+        assertEquals(Kibibytes(2L), Bytes(2048L).toKibibytes())
+        assertEquals(0.0, Kibibytes(100L).fractionOf(Kibibytes.ZERO), 0.0)
+        assertEquals(0.25, Kibibytes(25L).fractionOf(Kibibytes(100L)), 1e-9)
+        assertEquals(0f, Bytes(100L).fractionOf(Bytes.ZERO), 0f)
+        assertEquals(0.5f, Bytes(512L).fractionOf(Bytes(1024L)), 1e-6f)
+    }
 }

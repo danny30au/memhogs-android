@@ -2,11 +2,14 @@ package dev.collinsthomas.memhogs.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -20,11 +23,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -32,10 +34,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -44,7 +46,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -54,6 +61,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.collinsthomas.memhogs.R
+import dev.collinsthomas.memhogs.mem.Kibibytes
+
+private val FilterShape = RoundedCornerShape(8.dp)
+private val BarShape = RoundedCornerShape(6.dp)
+private val ChipShape = RoundedCornerShape(20.dp)
 
 @Composable
 internal fun GroupList(
@@ -68,9 +80,25 @@ internal fun GroupList(
     var confirmingForceStop by rememberSaveable { mutableStateOf(setOf<String>()) }
 
     val shown = remember(snapshot, filter) { snapshot.groups.matching(filter) }
-    val selectedGroups = remember(snapshot, selected) { snapshot.groups.filter { it.key in selected } }
+    val selectedGroups = remember(snapshot, selected) {
+        if (selected.isEmpty()) emptyList() else snapshot.groups.filter { it.key in selected }
+    }
     val selecting = selectedGroups.isNotEmpty()
-    val largestShare = (snapshot.groups.firstOrNull()?.shareOfRam ?: 1.0).coerceAtLeast(0.001)
+    val largestShare = remember(snapshot) {
+        (snapshot.groups.firstOrNull()?.shareOfRam ?: 1.0).coerceAtLeast(0.001)
+    }
+    val forceStopping = remember(snapshot, confirmingForceStop) {
+        if (confirmingForceStop.isEmpty()) {
+            emptyList()
+        } else {
+            snapshot.groups.filter { it.key in confirmingForceStop && it.canForceStop }
+        }
+    }
+
+    val toggleExpanded: (String) -> Unit = remember { { key -> expanded = expanded.toggle(key) } }
+    val toggleSelected: (String) -> Unit = remember { { key -> selected = selected.toggle(key) } }
+    val requestForceStopSingle: (String) -> Unit = remember { { key -> confirmingForceStop = setOf(key) } }
+    val reclaimSingle: (String) -> Unit = remember(onReclaim) { { key -> onReclaim(setOf(key)) } }
 
     BackHandler(enabled = selecting) { selected = emptySet() }
 
@@ -81,27 +109,27 @@ internal fun GroupList(
         } else {
             LazyColumn(Modifier.weight(1f), state = rememberListStateKeptAtTop(shown)) {
                 items(shown, key = { it.key }) { group ->
-                    Box(Modifier.animateItem()) {
+                    Box(if (motion) Modifier.animateItem() else Modifier) {
                         GroupRow(
                             group = group,
                             barFraction = (group.shareOfRam / largestShare).toFloat(),
                             motion = motion,
                             expanded = group.key in expanded,
                             selection = selectionOf(group, selecting, group.key in selected),
-                            onToggleExpanded = { expanded = expanded.toggle(group.key) },
-                            onToggleSelected = { selected = selected.toggle(group.key) },
-                            onReclaim = { onReclaim(setOf(group.key)) },
-                            onForceStop = { confirmingForceStop = setOf(group.key) },
+                            onToggleExpanded = toggleExpanded,
+                            onToggleSelected = toggleSelected,
+                            onReclaim = reclaimSingle,
+                            onForceStop = requestForceStopSingle,
                         )
                     }
                 }
                 item { ListFooter(shown.size, snapshot.groups.size) }
             }
         }
-        val forceStopping = snapshot.groups.filter { it.key in confirmingForceStop && it.canForceStop }
         if (forceStopping.isNotEmpty()) {
+            val labels = remember(forceStopping) { forceStopping.map { it.label } }
             ForceStopDialog(
-                labels = forceStopping.map { it.label },
+                labels = labels,
                 onConfirm = {
                     onForceStop(confirmingForceStop)
                     confirmingForceStop = emptySet()
@@ -111,10 +139,14 @@ internal fun GroupList(
             )
         }
         if (selecting) {
+            val selectedMemText = remember(selectedGroups) {
+                humanReadableKb(Kibibytes(selectedGroups.sumOf { it.mem.value }))
+            }
+            val canForceStopAny = remember(selectedGroups) { selectedGroups.any { it.canForceStop } }
             SelectionBar(
                 count = selectedGroups.size,
-                memText = humanReadableKb(selectedGroups.sumOf { it.memKb }),
-                canForceStop = selectedGroups.any { it.canForceStop },
+                memText = selectedMemText,
+                canForceStop = canForceStopAny,
                 onReclaim = {
                     onReclaim(selected)
                     selected = emptySet()
@@ -206,8 +238,9 @@ private fun FilterPrompt(filter: String, onChange: (String) -> Unit) {
     Row(
         Modifier
             .fillMaxWidth()
-            .background(Palette.Surface, RoundedCornerShape(8.dp))
-            .padding(horizontal = 12.dp, vertical = 9.dp),
+            .sizeIn(minHeight = 40.dp)
+            .background(Palette.Surface, FilterShape)
+            .padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text("$", fontFamily = Mono, fontSize = 14.sp, color = Palette.Green)
@@ -218,7 +251,7 @@ private fun FilterPrompt(filter: String, onChange: (String) -> Unit) {
                     stringResource(R.string.filter_hint),
                     fontFamily = Mono,
                     fontSize = 14.sp,
-                    color = Palette.Dim.copy(alpha = 0.6f),
+                    color = Palette.DimHint,
                 )
             }
             BasicTextField(
@@ -236,16 +269,20 @@ private fun FilterPrompt(filter: String, onChange: (String) -> Unit) {
         }
         if (filter.isNotEmpty()) {
             val clearLabel = stringResource(R.string.filter_clear)
-            Text(
-                "×",
-                fontFamily = Mono,
-                fontSize = 16.sp,
-                color = Palette.Dim,
-                modifier = Modifier
+            Box(
+                Modifier
+                    .sizeIn(minWidth = 36.dp, minHeight = 36.dp)
                     .semantics { contentDescription = clearLabel }
-                    .clickable { onChange("") }
-                    .padding(horizontal = 4.dp),
-            )
+                    .clickable { onChange("") },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    "×",
+                    fontFamily = Mono,
+                    fontSize = 16.sp,
+                    color = Palette.Dim,
+                )
+            }
         }
     }
 }
@@ -258,14 +295,20 @@ private fun GroupRow(
     motion: Boolean,
     expanded: Boolean,
     selection: RowSelection,
-    onToggleExpanded: () -> Unit,
-    onToggleSelected: () -> Unit,
-    onReclaim: () -> Unit,
-    onForceStop: () -> Unit,
+    onToggleExpanded: (String) -> Unit,
+    onToggleSelected: (String) -> Unit,
+    onReclaim: (String) -> Unit,
+    onForceStop: (String) -> Unit,
 ) {
     val expandable = group.members.size > 1 || group.canReclaim
     val hot = group.shareOfRam >= HOT_GROUP_SHARE_OF_RAM
     val selecting = selection != RowSelection.OFF
+    val widthState = animateFloatAsState(
+        targetValue = barFraction.coerceIn(0.02f, 1f),
+        animationSpec = if (motion) tween(700) else snap(),
+        label = "bar",
+    )
+    val barColor = if (hot) Palette.RedBar else Palette.AmberBar
 
     Column(
         Modifier
@@ -273,52 +316,58 @@ private fun GroupRow(
             .alpha(if (selection == RowSelection.UNAVAILABLE) 0.4f else 1f)
             .combinedClickable(
                 enabled = if (selecting) group.canReclaim else expandable,
-                onClick = if (selecting) onToggleSelected else onToggleExpanded,
-                onLongClick = onToggleSelected.takeIf { group.canReclaim },
+                onClick = {
+                    if (selecting) onToggleSelected(group.key) else onToggleExpanded(group.key)
+                },
+                onLongClick = if (group.canReclaim) {
+                    { onToggleSelected(group.key) }
+                } else {
+                    null
+                },
             )
             .padding(vertical = 4.dp),
     ) {
-        Box(Modifier.fillMaxWidth().selectedOutline(selection == RowSelection.SELECTED)) {
-            ShareOfRamBar(barFraction, hot, Modifier.matchParentSize())
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .selectedOutline(selection == RowSelection.SELECTED)
+                .drawBehind {
+                    val inset = 2.dp.toPx()
+                    val barHeight = (size.height - inset * 2f).coerceAtLeast(0f)
+                    val corner = CornerRadius(6.dp.toPx())
+                    drawRoundRect(
+                        color = barColor,
+                        topLeft = Offset(0f, inset),
+                        size = Size(size.width * widthState.value, barHeight),
+                        cornerRadius = corner,
+                    )
+                },
+        ) {
             GroupSummary(group, hot, motion, expandable, expanded, selection)
         }
         AnimatedVisibility(
             visible = expanded,
-            enter = expandVertically(tween(250)) + fadeIn(tween(250)),
-            exit = shrinkVertically(tween(200)),
+            enter = if (motion) expandVertically(tween(250)) + fadeIn(tween(250)) else EnterTransition.None,
+            exit = if (motion) shrinkVertically(tween(200)) else ExitTransition.None,
         ) {
             Column(Modifier.padding(start = 14.dp, bottom = 8.dp)) {
-                MemberTree(group.members, group.key)
-                if (group.canReclaim) ReclaimPanel(group.canForceStop, onReclaim, onForceStop)
+                MemberTree(group.members)
+                if (group.canReclaim) {
+                    ReclaimPanel(
+                        canForceStop = group.canForceStop,
+                        onReclaim = { onReclaim(group.key) },
+                        onForceStop = { onForceStop(group.key) },
+                    )
+                }
             }
         }
     }
 }
 
 private fun Modifier.selectedOutline(selected: Boolean): Modifier = if (selected) {
-    border(1.dp, Palette.Amber.copy(alpha = 0.6f), RoundedCornerShape(6.dp))
+    border(1.dp, Palette.AmberBorder, BarShape)
 } else {
     this
-}
-
-@Composable
-private fun ShareOfRamBar(fraction: Float, hot: Boolean, modifier: Modifier) {
-    val width by animateFloatAsState(
-        targetValue = fraction.coerceIn(0.02f, 1f),
-        animationSpec = tween(700),
-        label = "bar",
-    )
-    Box(modifier.padding(vertical = 2.dp)) {
-        Box(
-            Modifier
-                .fillMaxWidth(width)
-                .fillMaxHeight()
-                .background(
-                    (if (hot) Palette.Red else Palette.Amber).copy(alpha = 0.07f),
-                    RoundedCornerShape(6.dp),
-                ),
-        )
-    }
 }
 
 @Composable
@@ -366,7 +415,7 @@ private fun SelectionMark(selection: RowSelection) {
 }
 
 @Composable
-private fun MemberTree(members: List<UiMember>, owner: String) {
+private fun MemberTree(members: List<UiMember>) {
     members.forEachIndexed { index, member ->
         val branch = if (index == members.lastIndex) "└─" else "├─"
         Row(Modifier.padding(top = 5.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -381,7 +430,7 @@ private fun MemberTree(members: List<UiMember>, owner: String) {
             )
             Spacer(Modifier.width(8.dp))
             Text(
-                "${nameWithinGroup(member.name, owner)} [${member.pid}]",
+                "${member.name} [${member.pid}]",
                 fontFamily = Mono,
                 fontSize = 12.sp,
                 color = Palette.Dim,
@@ -423,7 +472,7 @@ private fun ExpandChip(expanded: Boolean, count: Int) {
     Row(
         Modifier
             .padding(top = 5.dp)
-            .border(1.dp, Palette.Dim.copy(alpha = 0.35f), RoundedCornerShape(20.dp))
+            .border(1.dp, Palette.DimBorder, ChipShape)
             .padding(horizontal = 9.dp, vertical = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -438,30 +487,29 @@ private fun ExpandChip(expanded: Boolean, count: Int) {
             pluralStringResource(R.plurals.process_count, count, count),
             fontFamily = Mono,
             fontSize = 11.sp,
-            color = Palette.Text.copy(alpha = 0.85f),
+            color = Palette.TextSubtle,
         )
     }
 }
 
 @Composable
 private fun ShareOfRamText(text: String, hot: Boolean, motion: Boolean) {
-    val alpha: Float = if (hot && motion) {
+    val pulseAlpha: State<Float>? = if (hot && motion) {
         val transition = rememberInfiniteTransition(label = "hot")
         transition.animateFloat(
             initialValue = 1f,
             targetValue = 0.45f,
             animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
             label = "hotpulse",
-        ).value
+        )
     } else {
-        1f
+        null
     }
     Text(
         text,
         fontFamily = Mono,
         fontSize = 12.sp,
-        color = (if (hot) Palette.Red else Palette.Dim).copy(alpha = alpha),
+        color = if (hot) Palette.Red else Palette.Dim,
+        modifier = Modifier.graphicsLayer { alpha = pulseAlpha?.value ?: 1f },
     )
 }
-
-internal fun nameWithinGroup(processName: String, owner: String): String = processName.removePrefix("$owner:")

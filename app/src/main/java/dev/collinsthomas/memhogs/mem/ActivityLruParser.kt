@@ -19,51 +19,64 @@ object ActivityLruParser {
             var i = slashU + 2
             val userStart = i
             var userId = 0
+            var overflow = false
             while (i < len && text[i] in '0'..'9') {
-                userId = userId * 10 + (text[i] - '0')
+                val digit = text[i] - '0'
+                if (userId > (Int.MAX_VALUE - digit) / 10) {
+                    overflow = true
+                    break
+                }
+                userId = userId * 10 + digit
                 i++
             }
-            if (i == userStart || i >= len || text[i] != 'a') {
+            if (overflow || i == userStart || i >= len || text[i] != 'a') {
                 pos = i
                 continue
             }
-            i++ // skip 'a'
+            i++
 
             val appStart = i
             var appId = 0
             while (i < len && text[i] in '0'..'9') {
-                appId = appId * 10 + (text[i] - '0')
+                val digit = text[i] - '0'
+                if (appId > (Int.MAX_VALUE - digit) / 10) {
+                    overflow = true
+                    break
+                }
+                appId = appId * 10 + digit
                 i++
             }
-            if (i == appStart || i >= len || text[i] != 'i') {
+            if (overflow || i == appStart || i >= len || text[i] != 'i') {
                 pos = i
                 continue
             }
-            i++ // skip 'i'
+            i++
 
             val isoStart = i
             while (i < len && text[i] in '0'..'9') {
                 i++
             }
             pos = i
-            if (i == isoStart) continue
+            if (i == isoStart || (i < len && text[i] > ' ')) continue
 
-            // Walk backwards across non-whitespace to find "<pid>:<processName>/u..."
             var tokenStart = slashU - 1
-            while (tokenStart >= 0 && !text[tokenStart].isWhitespace()) {
+            while (tokenStart >= 0 && text[tokenStart] > ' ') {
                 tokenStart--
             }
-            if (tokenStart < 0) continue
 
             var p = tokenStart + 1
             val pidStart = p
             var pid = 0
             while (p < slashU && text[p] in '0'..'9') {
-                pid = pid * 10 + (text[p] - '0')
+                val digit = text[p] - '0'
+                if (pid > (Int.MAX_VALUE - digit) / 10) {
+                    overflow = true
+                    break
+                }
+                pid = pid * 10 + digit
                 p++
             }
-            // Require at least one digit for pid, ':', and at least one char before "/u"
-            if (p == pidStart || p + 1 >= slashU || text[p] != ':') continue
+            if (overflow || p == pidStart || p + 1 >= slashU || text[p] != ':') continue
 
             val map = result ?: HashMap<Int, Int>().also { result = it }
             map[pid] = hostUid(userId, appId)
