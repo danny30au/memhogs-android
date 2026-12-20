@@ -177,16 +177,20 @@ class ShellService : IShellService.Stub() {
 
         return try {
             val deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(COMMAND_TIMEOUT_SECONDS)
-            readFuture = ioExecutor.submit(Callable {
-                ParcelFileDescriptor.AutoCloseInputStream(readFd).use { input ->
-                    readUtf8(input, DUMP_INITIAL_BYTES)
-                }
-            })
-            dumpFuture = ioExecutor.submit(Callable {
-                writeFd.use { fd ->
-                    binder.dump(fd.fileDescriptor, args)
-                }
-            })
+            readFuture = ioExecutor.submit(
+                Callable {
+                    ParcelFileDescriptor.AutoCloseInputStream(readFd).use { input ->
+                        readUtf8(input, DUMP_INITIAL_BYTES)
+                    }
+                },
+            )
+            dumpFuture = ioExecutor.submit(
+                Callable {
+                    writeFd.use { fd ->
+                        binder.dump(fd.fileDescriptor, args)
+                    }
+                },
+            )
 
             dumpFuture.get(remainingNanos(deadlineNanos), TimeUnit.NANOSECONDS)
             readFuture.get(remainingNanos(deadlineNanos), TimeUnit.NANOSECONDS).takeIf { it.isNotEmpty() }
@@ -224,9 +228,11 @@ class ShellService : IShellService.Stub() {
         closeQuietly(process.outputStream)
 
         val deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(COMMAND_TIMEOUT_SECONDS)
-        val outputFuture = ioExecutor.submit(Callable {
-            process.inputStream.use { readUtf8(it, initialBufferBytes) }
-        })
+        val outputFuture = ioExecutor.submit(
+            Callable {
+                process.inputStream.use { readUtf8(it, initialBufferBytes) }
+            },
+        )
 
         try {
             if (!process.waitFor(remainingNanos(deadlineNanos), TimeUnit.NANOSECONDS)) {
@@ -318,9 +324,5 @@ class ShellService : IShellService.Stub() {
         fun toUtf8String(): String = String(buf, 0, count, Charsets.UTF_8)
     }
 
-    private class ActivityManagerMethods(
-        val asInterface: Method,
-        val killBackground: Method,
-        val forceStop: Method,
-    )
+    private class ActivityManagerMethods(val asInterface: Method, val killBackground: Method, val forceStop: Method)
 }
